@@ -141,23 +141,23 @@ pagina = st.session_state["pagina"]
 rol = st.session_state["rol"]
 
 if pagina == "Inicio":
-    from pages.inicio import render
+    from page_modules.inicio import render
     render(rol)
 elif pagina == "Simulador":
-    from pages.simulador import render
+    from page_modules.simulador import render
     render(rol)
 elif pagina == "Alzas de Costos":
-    from pages.alzas_costos import render
+    from page_modules.alzas_costos import render
     render(rol)
 elif pagina == "Control de Descuentos":
-    from pages.control_descuentos import render
+    from page_modules.control_descuentos import render
     render(rol)
 elif pagina == "Fichas de Tendencia":
-    from pages.fichas_tendencia import render
+    from page_modules.fichas_tendencia import render
     render(rol)
 elif pagina == "Borradores y Aprobaciones":
-    from pages.borradores import render
+    from page_modules.borradores import render
     render(rol)
 elif pagina == "Chat de Datos":
-    from pages.chat_datos import render
+    from page_modules.chat_datos import render
     render(rol)
