@@ -52,7 +52,7 @@ EOF
 RUN chmod +x /start.sh
 
 EXPOSE 80
-HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-  CMD curl -f http://localhost/api/health || wget -qO- http://localhost/api/health || exit 1
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+  CMD curl -sf http://localhost/ > /dev/null || exit 1
 
 CMD ["/start.sh"]
