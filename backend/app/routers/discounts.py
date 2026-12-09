@@ -69,28 +69,20 @@ async def get_discounts(
         dr = await db.execute(text(date_range))
         d_from, d_to = dr.fetchone()
 
+        date_expr = f'"{date_col}"' if date_col else "NULL"
+        approval_expr = f'"{approval_col}"' if approval_col else "NULL"
+        vendor_expr = f'COALESCE("{vendor_col}"::text,\'Sin vendedor\') as vendedor' if vendor_col else "'Sin vendedor' as vendedor"
+
         q = f"""
             SELECT
-                COALESCE("{vendor_col}"::text,'Sin vendedor') as vendedor,
+                {vendor_expr},
                 "{disc_col}"::numeric as descuento_pct,
                 COALESCE("{price_col}"::numeric,0) as importe,
-                {"\"" + date_col + "\"" if date_col else "NULL"} as fecha,
-                {"\"" + approval_col + "\"" if approval_col else "NULL"} as aprobado
+                {date_expr} as fecha,
+                {approval_expr} as aprobado
             FROM "{tname}"
             WHERE "{disc_col}"::numeric > 0
               {approval_check}
-              {cancelled_filter}
-            ORDER BY "{disc_col}"::numeric DESC
-            LIMIT 200
-        """ if vendor_col else f"""
-            SELECT
-                'Sin vendedor' as vendedor,
-                "{disc_col}"::numeric as descuento_pct,
-                COALESCE("{price_col}"::numeric,0) as importe,
-                {"\"" + date_col + "\"" if date_col else "NULL"} as fecha,
-                NULL as aprobado
-            FROM "{tname}"
-            WHERE "{disc_col}"::numeric > 0
               {cancelled_filter}
             ORDER BY "{disc_col}"::numeric DESC
             LIMIT 200
