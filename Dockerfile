@@ -8,7 +8,7 @@ RUN npm install
 COPY frontend/ ./
 RUN npm run build
 
-# ── Stage 2: Python backend ────────────────────────────────────────────────────
+# ── Stage 2: Python backend + nginx ────────────────────────────────────────────
 FROM python:3.11-slim AS backend
 WORKDIR /app
 
@@ -19,40 +19,20 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./
 
-# Copy built frontend into nginx root
+# Copy built React app into nginx web root
 COPY --from=frontend-build /app/frontend/dist /usr/share/nginx/html
 
-# nginx config: serve static on port 80, proxy /api to FastAPI on 8000
-RUN cat > /etc/nginx/conf.d/default.conf <<'EOF'
-server {
-    listen 80;
-    root /usr/share/nginx/html;
-    index index.html;
+# Copy nginx config from file (avoids heredoc failures in some builders)
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+# Remove default nginx welcome page config
+RUN rm -f /etc/nginx/sites-enabled/default
 
-    location /api/ {
-        proxy_pass http://127.0.0.1:8000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_read_timeout 60s;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-}
-EOF
-
-# Startup script: run FastAPI + nginx
-RUN cat > /start.sh <<'EOF'
-#!/bin/sh
-uvicorn app.main:app --host 127.0.0.1 --port 8000 &
-sleep 2
-nginx -g "daemon off;"
-EOF
+# Copy and enable startup script
+COPY start.sh /start.sh
 RUN chmod +x /start.sh
 
 EXPOSE 80
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=5 \
   CMD curl -sf http://localhost/ > /dev/null || exit 1
 
 CMD ["/start.sh"]
