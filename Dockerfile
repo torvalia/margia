@@ -22,10 +22,11 @@ COPY backend/ ./
 # Copy built React app into nginx web root
 COPY --from=frontend-build /app/frontend/dist /usr/share/nginx/html
 
-# Copy nginx config from file (avoids heredoc failures in some builders)
-COPY nginx.conf /etc/nginx/conf.d/default.conf
-# Remove default nginx welcome page config
-RUN rm -f /etc/nginx/sites-enabled/default
+# Completely replace nginx config — wipe all defaults, install only ours
+RUN rm -f /etc/nginx/sites-enabled/default \
+    && rm -f /etc/nginx/sites-available/default \
+    && rm -f /etc/nginx/conf.d/*.conf
+COPY nginx.conf /etc/nginx/conf.d/margia.conf
 
 # Copy and enable startup script
 COPY start.sh /start.sh
