@@ -30,7 +30,7 @@ server {
     index index.html;
 
     location /api/ {
-        proxy_pass http://127.0.0.1:8000/api/;
+        proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_read_timeout 60s;
@@ -46,11 +46,13 @@ EOF
 RUN cat > /start.sh <<'EOF'
 #!/bin/sh
 uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+sleep 2
 nginx -g "daemon off;"
 EOF
 RUN chmod +x /start.sh
 
 EXPOSE 80
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD curl -f http://localhost/api/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+  CMD curl -f http://localhost/api/health || wget -qO- http://localhost/api/health || exit 1
 
 CMD ["/start.sh"]
