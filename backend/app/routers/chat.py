@@ -1,180 +1,152 @@
 """
-/api/chat — natural-language data queries.
-Translates user questions to safe read-only SQL and returns results + chart hint.
-No LLM available → uses rule-based query builder; shows the SQL used.
+/api/chat — pregúntale a los datos: consultas en lenguaje natural.
+Schema: torvalia. Muestra la query usada, tabla y gráfica sugerida.
 """
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
-from app.database import get_db
+from app.database import get_db, DB_SCHEMA
 from pydantic import BaseModel
-from typing import Optional
 import re
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+SCHEMA = DB_SCHEMA
+
+# Known queries by keyword
+QUERY_MAP = {
+    "margen por vendedor": {
+        "sql": f"""SELECT e.full_name AS vendedor,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost))/NULLIF(SUM(sol.qty*sol.unit_price),0)*100 AS margen_pct,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost)) AS margen_mxn
+        FROM {SCHEMA}.sales_order_lines sol
+        JOIN {SCHEMA}.sales_orders so ON so.order_id=sol.order_id
+        JOIN {SCHEMA}.employees e ON e.employee_id=so.sales_rep_id
+        WHERE so.status!='cancelled'
+        GROUP BY e.full_name ORDER BY margen_pct DESC""",
+        "chart": "bar", "x": "vendedor", "y": "margen_pct", "label": "Margen % por vendedor",
+    },
+    "top producto": {
+        "sql": f"""SELECT p.name AS producto, p.category,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost)) AS margen_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost))/NULLIF(SUM(sol.qty*sol.unit_price),0)*100 AS margen_pct
+        FROM {SCHEMA}.sales_order_lines sol
+        JOIN {SCHEMA}.products p ON p.product_id=sol.product_id
+        JOIN {SCHEMA}.sales_orders so ON so.order_id=sol.order_id
+        WHERE so.status!='cancelled'
+        GROUP BY p.name, p.category ORDER BY venta_mxn DESC LIMIT 20""",
+        "chart": "bar", "x": "producto", "y": "venta_mxn", "label": "Top productos por venta",
+    },
+    "descuento": {
+        "sql": f"""SELECT e.full_name AS vendedor,
+            AVG(sol.discount_pct) AS descuento_promedio,
+            MAX(sol.discount_pct) AS descuento_maximo,
+            COUNT(*) AS lineas
+        FROM {SCHEMA}.sales_order_lines sol
+        JOIN {SCHEMA}.sales_orders so ON so.order_id=sol.order_id
+        JOIN {SCHEMA}.employees e ON e.employee_id=so.sales_rep_id
+        WHERE so.status!='cancelled' AND sol.discount_pct > 0
+        GROUP BY e.full_name ORDER BY descuento_promedio DESC""",
+        "chart": "bar", "x": "vendedor", "y": "descuento_promedio", "label": "Descuento promedio por vendedor",
+    },
+    "cliente": {
+        "sql": f"""SELECT c.name AS cliente, c.segment, c.city,
+            COUNT(DISTINCT so.order_id) AS pedidos,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost))/NULLIF(SUM(sol.qty*sol.unit_price),0)*100 AS margen_pct
+        FROM {SCHEMA}.customers c
+        JOIN {SCHEMA}.sales_orders so ON so.customer_id=c.customer_id
+        JOIN {SCHEMA}.sales_order_lines sol ON sol.order_id=so.order_id
+        WHERE so.status!='cancelled'
+        GROUP BY c.name, c.segment, c.city ORDER BY venta_mxn DESC LIMIT 30""",
+        "chart": "bar", "x": "cliente", "y": "venta_mxn", "label": "Venta por cliente",
+    },
+    "tendencia": {
+        "sql": f"""SELECT DATE_TRUNC('month', so.order_date) AS mes,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost))/NULLIF(SUM(sol.qty*sol.unit_price),0)*100 AS margen_pct
+        FROM {SCHEMA}.sales_orders so
+        JOIN {SCHEMA}.sales_order_lines sol ON sol.order_id=so.order_id
+        WHERE so.status!='cancelled'
+        GROUP BY mes ORDER BY mes""",
+        "chart": "line", "x": "mes", "y": "margen_pct", "label": "Tendencia de margen mensual",
+    },
+    "proveedor": {
+        "sql": f"""SELECT s.name AS proveedor,
+            COUNT(DISTINCT p.product_id) AS productos,
+            AVG(p.list_price-p.standard_cost)/NULLIF(AVG(p.list_price),0)*100 AS margen_catalogo_pct,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn
+        FROM {SCHEMA}.suppliers s
+        JOIN {SCHEMA}.products p ON p.supplier_id=s.supplier_id
+        LEFT JOIN {SCHEMA}.sales_order_lines sol ON sol.product_id=p.product_id
+        LEFT JOIN {SCHEMA}.sales_orders so ON so.order_id=sol.order_id AND so.status!='cancelled'
+        GROUP BY s.name ORDER BY venta_mxn DESC NULLS LAST""",
+        "chart": "bar", "x": "proveedor", "y": "margen_catalogo_pct", "label": "Margen catálogo por proveedor",
+    },
+    "sucursal": {
+        "sql": f"""SELECT w.name AS sucursal, w.city,
+            COUNT(DISTINCT so.order_id) AS pedidos,
+            SUM(sol.qty*sol.unit_price) AS venta_mxn,
+            SUM(sol.qty*(sol.unit_price-sol.unit_cost))/NULLIF(SUM(sol.qty*sol.unit_price),0)*100 AS margen_pct
+        FROM {SCHEMA}.warehouses w
+        JOIN {SCHEMA}.sales_orders so ON so.warehouse_id=w.warehouse_id
+        JOIN {SCHEMA}.sales_order_lines sol ON sol.order_id=so.order_id
+        WHERE so.status!='cancelled'
+        GROUP BY w.name, w.city ORDER BY venta_mxn DESC""",
+        "chart": "bar", "x": "sucursal", "y": "venta_mxn", "label": "Venta por sucursal",
+    },
+}
+
 
 class ChatRequest(BaseModel):
-    question: str
-    save_as_report: Optional[bool] = False
-    report_name: Optional[str] = None
-
-
-# Stored reports (in-memory; no DB writes)
-_reports: list[dict] = []
-
-
-KEYWORD_QUERIES = [
-    (r"vend\w+.*menor.*margen|menor.*margen.*vend", "SELECT vendedor, ROUND(AVG(margen)::numeric*100,2) as margen_pct, SUM(precio_venta) as venta FROM {sales} GROUP BY vendedor ORDER BY margen_pct ASC LIMIT 10", "bar", "Vendedores con menor margen"),
-    (r"vend\w+.*mayor.*margen|mayor.*margen.*vend", "SELECT vendedor, ROUND(AVG(margen)::numeric*100,2) as margen_pct, SUM(precio_venta) as venta FROM {sales} GROUP BY vendedor ORDER BY margen_pct DESC LIMIT 10", "bar", "Vendedores con mayor margen"),
-    (r"producto.*top|top.*producto|mejor.*producto|producto.*mayor.*venta", "SELECT producto, SUM(precio_venta) as venta_total FROM {sales} GROUP BY producto ORDER BY venta_total DESC LIMIT 10", "bar", "Productos por venta"),
-    (r"evoluci|tendencia|mes.*mes|mensual", "SELECT DATE_TRUNC('month',fecha) as mes, ROUND(SUM(precio_venta-costo)/NULLIF(SUM(precio_venta),0)*100,2) as margen_pct, SUM(precio_venta) as venta FROM {sales} GROUP BY 1 ORDER BY 1", "line", "Tendencia mensual de margen"),
-    (r"sucursal|branch|tienda", "SELECT sucursal, ROUND(AVG(margen)::numeric*100,2) as margen_pct, SUM(precio_venta) as venta FROM {sales} GROUP BY sucursal ORDER BY venta DESC LIMIT 10", "bar", "Margen por sucursal"),
-    (r"cliente.*top|top.*cliente|mejor.*cliente|cliente.*mayor", "SELECT cliente, SUM(precio_venta) as venta_total, ROUND(AVG(margen)::numeric*100,2) as margen_pct FROM {sales} GROUP BY cliente ORDER BY venta_total DESC LIMIT 10", "bar", "Clientes por venta"),
-    (r"categoria|categor", "SELECT categoria, ROUND(AVG(margen)::numeric*100,2) as margen_pct, SUM(precio_venta) as venta FROM {sales} GROUP BY categoria ORDER BY venta DESC LIMIT 10", "bar", "Margen por categoría"),
-    (r"descuento.*promedio|promedio.*descuento", "SELECT vendedor, ROUND(AVG(descuento)::numeric*100,2) as desc_prom_pct, COUNT(*) as pedidos FROM {sales} GROUP BY vendedor ORDER BY desc_prom_pct DESC LIMIT 10", "bar", "Descuento promedio por vendedor"),
-    (r"total.*venta|venta.*total", "SELECT DATE_TRUNC('month',fecha) as mes, SUM(precio_venta) as venta_total FROM {sales} GROUP BY 1 ORDER BY 1", "line", "Ventas totales por mes"),
-]
-
-
-async def _find_sales(db):
-    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines"]
-    r = await db.execute(text("""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    return row[0] if row else None
-
-
-async def _get_columns(db, table):
-    r = await db.execute(text("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=:t"), {"t": table})
-    return [c[0] for c in r.fetchall()]
-
-
-def _adapt_query(q_template: str, tname: str, cols: list[str]) -> str:
-    """Replace placeholder column names with actual column names found in the table."""
-    def find(kws):
-        for c in cols:
-            if any(k in c.lower() for k in kws):
-                return c
-        return None
-
-    q = q_template.replace("{sales}", f'"{tname}"')
-    # Replace common column references
-    replacements = {
-        "vendedor": find(["vendedor","vendor","seller"]) or "vendedor",
-        "margen": find(["margen","margin"]) or "margen",
-        "precio_venta": find(["precio_venta","precio","price","total","importe","revenue"]) or "precio_venta",
-        "costo": find(["costo","cost"]) or "costo",
-        "fecha": find(["fecha","date"]) or "fecha",
-        "producto": find(["producto","product","sku"]) or "producto",
-        "sucursal": find(["sucursal","branch","tienda"]) or "sucursal",
-        "cliente": find(["cliente","customer"]) or "cliente",
-        "categoria": find(["categoria","category","familia"]) or "categoria",
-        "descuento": find(["descuento","discount","dto"]) or "descuento",
-    }
-    for placeholder, actual in replacements.items():
-        q = q.replace(placeholder, actual)
-    return q
+    pregunta: str
 
 
 @router.post("")
-async def ask(req: ChatRequest, db: AsyncSession = Depends(get_db)):
+async def chat_query(req: ChatRequest, db: AsyncSession = Depends(get_db)):
     if db is None:
-        return {"error": "sin_dato", "answer": "Base de datos no disponible"}
+        return {"error": "sin_dato", "respuesta": "DATABASE_URL no configurado"}
 
-    question_lower = req.question.lower()
-    sales_table = await _find_sales(db)
+    pregunta = req.pregunta.lower()
 
-    if not sales_table:
-        return {
-            "question": req.question,
-            "answer": "No se encontró tabla de ventas reconocible en la base de datos.",
-            "sql": None,
-            "data": [],
-            "chart_type": None,
-        }
-
-    cols = await _get_columns(db, sales_table)
-
-    # Match question to a template
-    matched_q = None
-    chart_type = "table"
-    chart_title = req.question
-
-    for pattern, q_template, ctype, ctitle in KEYWORD_QUERIES:
-        if re.search(pattern, question_lower):
-            matched_q = _adapt_query(q_template, sales_table, cols)
-            chart_type = ctype
-            chart_title = ctitle
+    # Find best matching query
+    matched_key = None
+    for key in QUERY_MAP:
+        keywords = key.split()
+        if any(kw in pregunta for kw in keywords):
+            matched_key = key
             break
 
-    if not matched_q:
-        # Generic fallback: aggregate query on the sales table
-        def find(kws):
-            for c in cols:
-                if any(k in c.lower() for k in kws):
-                    return c
-            return None
-        p = find(["precio_venta","precio","price","total","importe","revenue"])
-        c = find(["costo","cost"])
-        d = find(["fecha","date"])
-        if p and c and d:
-            matched_q = f'SELECT DATE_TRUNC(\'month\',"{d}") as mes, ROUND(SUM("{p}"-"{c}")/NULLIF(SUM("{p}"),0)*100,2) as margen_pct, SUM("{p}") as venta FROM "{sales_table}" GROUP BY 1 ORDER BY 1'
-            chart_type = "line"
-            chart_title = "Margen mensual"
-        else:
-            return {
-                "question": req.question,
-                "answer": "No pude construir una consulta para esa pregunta. Intenta con: 'vendedores con menor margen', 'top productos', 'tendencia mensual', etc.",
-                "sql": None,
-                "data": [],
-                "chart_type": None,
-            }
+    if not matched_key:
+        # Fallback: try to build a simple query
+        return {
+            "respuesta": "No encontré una consulta específica para esa pregunta. Intenta con: margen por vendedor, top productos, descuentos, clientes, tendencia mensual, proveedores, o sucursales.",
+            "sugerencias": list(QUERY_MAP.keys()),
+            "tabla": [],
+            "query_usada": None,
+            "chart": None,
+        }
 
+    qinfo = QUERY_MAP[matched_key]
     try:
-        r = await db.execute(text(matched_q))
-        rows = r.fetchall()
-        keys = list(r.keys()) if hasattr(r, 'keys') else [f"col{i}" for i in range(len(rows[0]) if rows else 0)]
-        data = [dict(zip(keys, row)) for row in rows]
-        # Convert non-serializable types
-        for d_row in data:
-            for k, v in d_row.items():
-                if hasattr(v, 'isoformat'):
-                    d_row[k] = v.isoformat()
-                elif v is not None:
-                    try:
-                        d_row[k] = float(v) if isinstance(v, (int, float)) else str(v)
-                    except Exception:
-                        d_row[k] = str(v)
-
-        answer_text = f"Resultado de la consulta sobre '{sales_table}': {len(data)} filas."
-
-        if req.save_as_report and req.report_name:
-            _reports.append({
-                "id": len(_reports) + 1,
-                "name": req.report_name,
-                "question": req.question,
-                "sql": matched_q,
-                "data": data,
-                "chart_type": chart_type,
-                "chart_title": chart_title,
-            })
+        r = await db.execute(text(qinfo["sql"]))
+        rows = [dict(row) for row in r.mappings().all()]
+        # Serialize decimals
+        for row in rows:
+            for k, v in row.items():
+                if hasattr(v, '__float__'):
+                    row[k] = round(float(v), 2)
+                elif hasattr(v, 'isoformat'):
+                    row[k] = str(v)[:10]
 
         return {
-            "question": req.question,
-            "answer": answer_text,
-            "sql": matched_q,
-            "table": sales_table,
-            "data": data,
-            "chart_type": chart_type,
-            "chart_title": chart_title,
+            "respuesta": f"Encontré {len(rows)} registros para '{matched_key}'.",
+            "tabla": rows,
+            "query_usada": qinfo["sql"],
+            "chart": {"tipo": qinfo["chart"], "x": qinfo["x"], "y": qinfo["y"], "label": qinfo["label"]},
+            "fuente": f"schema: {SCHEMA}",
         }
     except Exception as e:
-        return {"question": req.question, "answer": f"Error ejecutando consulta: {e}", "sql": matched_q, "data": [], "chart_type": None}
-
-
-@router.get("/reports")
-async def get_reports():
-    return {"reports": _reports}
+        return {"error": str(e), "respuesta": f"Error al ejecutar la consulta: {e}", "tabla": [], "query_usada": qinfo["sql"]}

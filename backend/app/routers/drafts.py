@@ -1,108 +1,97 @@
 """
-/api/drafts — draft management and approval flow.
-Nothing is sent automatically; all actions produce drafts for human review.
-Drafts are stored in-memory (read-only DB; no persistence).
+/api/drafts — borradores generados por la app.
+En memoria (no persiste en BD — solo lectura). Genera borradores de aviso de alza de costo
+y solicitudes de aprobación de descuento.
+Schema de consulta: torvalia.
 """
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from app.database import get_db, DB_SCHEMA
 from pydantic import BaseModel
-from typing import Optional, Literal
-from datetime import datetime
-import uuid
+from typing import Optional
+from datetime import date
 
 router = APIRouter(prefix="/api/drafts", tags=["drafts"])
 
-_drafts: dict[str, dict] = {}
-
-ROLES_ALLOWED = {
-    "approve": ["Gerente Comercial", "Director Comercial", "Finanzas"],
-    "reject": ["Gerente Comercial", "Director Comercial", "Finanzas"],
-    "create": ["Analista", "Gerente Comercial", "Finanzas"],
-}
+# In-memory store (resets on restart — by design, solo lectura)
+_drafts: list[dict] = []
+_next_id = 1
 
 
-class DraftCreate(BaseModel):
-    type: Literal["aviso_alza_costo", "solicitud_descuento", "reporte", "revision", "otro"]
-    title: str
-    body: str
-    related_entity: Optional[str] = None
-    created_by: str = "Analista"
-    role: str = "Analista"
-
-
-class DraftAction(BaseModel):
-    action: Literal["approve", "reject", "mark_review"]
-    actor: str
-    role: str
-    comment: Optional[str] = None
+class DraftRequest(BaseModel):
+    tipo: str  # "aviso_alza_costo" | "solicitud_aprobacion_descuento" | "revision"
+    referencia_id: Optional[str] = None
+    notas: Optional[str] = None
 
 
 @router.get("")
-async def list_drafts(status: Optional[str] = Query(None)):
-    all_drafts = list(_drafts.values())
-    if status:
-        all_drafts = [d for d in all_drafts if d["status"] == status]
-    return {"drafts": sorted(all_drafts, key=lambda d: d["created_at"], reverse=True)}
+async def list_drafts():
+    return {"drafts": _drafts, "total": len(_drafts),
+            "advertencia": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía."}
 
 
-@router.post("")
-async def create_draft(draft: DraftCreate):
-    if draft.role not in ROLES_ALLOWED["create"]:
-        return {"error": f"Rol '{draft.role}' no tiene permiso para crear borradores"}
-    did = str(uuid.uuid4())[:8]
-    now = datetime.utcnow().isoformat()
-    _drafts[did] = {
-        "id": did,
-        "type": draft.type,
-        "title": draft.title,
-        "body": draft.body,
-        "related_entity": draft.related_entity,
-        "created_by": draft.created_by,
-        "created_at": now,
-        "status": "borrador",
-        "history": [{"at": now, "action": "created", "actor": draft.created_by, "role": draft.role, "comment": None}],
-        "note": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
+@router.post("/aviso-alza-costo")
+async def create_cost_increase_draft(req: DraftRequest, db: AsyncSession = Depends(get_db)):
+    global _next_id
+    if db is None:
+        return {"error": "sin_dato"}
+
+    producto_id = req.referencia_id
+    texto = f"""BORRADOR — AVISO DE ALZA DE COSTO
+Fecha: {date.today().isoformat()}
+Producto ID: {producto_id or "N/D"}
+
+Estimado cliente,
+
+Le informamos que hemos registrado un alza en el costo del producto referenciado, conforme a lo establecido en POL-FIN-004 v3.2 §2.3. En consecuencia, procederemos a revisar el precio de lista en un plazo de 30 días naturales.
+
+Le notificamos con al menos 5 días hábiles de anticipación, según lo estipulado en nuestra política comercial.
+
+Le invitamos a contactar a su ejecutivo de cuenta para revisar alternativas o condiciones especiales.
+
+Notas adicionales: {req.notas or "(sin notas)"}
+
+[REVISAR ANTES DE ENVIAR — BORRADOR GENERADO POR MARGIA]
+"""
+    draft = {
+        "id": _next_id,
+        "tipo": "aviso_alza_costo",
+        "referencia_id": producto_id,
+        "estado": "borrador",
+        "fecha_creacion": date.today().isoformat(),
+        "texto": texto,
+        "advertencia": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
     }
-    return {"id": did, "draft": _drafts[did]}
+    _drafts.append(draft)
+    _next_id += 1
+    return draft
 
 
-@router.get("/{did}")
-async def get_draft(did: str):
-    if did not in _drafts:
-        return {"error": "sin_dato"}
-    return {"draft": _drafts[did]}
+@router.post("/solicitud-aprobacion")
+async def create_approval_draft(req: DraftRequest, db: AsyncSession = Depends(get_db)):
+    global _next_id
+    texto = f"""BORRADOR — SOLICITUD DE APROBACIÓN DE DESCUENTO
+Fecha: {date.today().isoformat()}
+Pedido/Referencia: {req.referencia_id or "N/D"}
 
+Solicito la aprobación del descuento aplicado en el pedido referenciado, conforme a POL-FIN-004 v3.2 §2.2.
 
-@router.post("/{did}/action")
-async def act_on_draft(did: str, action: DraftAction):
-    if did not in _drafts:
-        return {"error": "sin_dato"}
-    draft = _drafts[did]
+Justificación: {req.notas or "(pendiente de completar)"}
 
-    if action.action in ("approve", "reject") and action.role not in ROLES_ALLOWED[action.action]:
-        return {"error": f"Rol '{action.role}' no puede {action.action} borradores. Requiere: {ROLES_ALLOWED[action.action]}"}
+Este borrador requiere revisión de Finanzas y de la Dirección Comercial antes de ser enviado.
 
-    now = datetime.utcnow().isoformat()
-    new_status = {
-        "approve": "aprobado",
-        "reject": "rechazado",
-        "mark_review": "en_revision",
-    }[action.action]
-
-    draft["status"] = new_status
-    draft["history"].append({
-        "at": now,
-        "action": action.action,
-        "actor": action.actor,
-        "role": action.role,
-        "comment": action.comment,
-    })
-    return {"draft": draft}
-
-
-@router.get("/audit/log")
-async def audit_log():
-    log = []
-    for draft in _drafts.values():
-        for entry in draft["history"]:
-            log.append({**entry, "draft_id": draft["id"], "draft_title": draft["title"]})
-    return {"log": sorted(log, key=lambda e: e["at"], reverse=True)}
+[REVISAR ANTES DE ENVIAR — BORRADOR GENERADO POR MARGIA]
+"""
+    draft = {
+        "id": _next_id,
+        "tipo": "solicitud_aprobacion_descuento",
+        "referencia_id": req.referencia_id,
+        "estado": "borrador",
+        "fecha_creacion": date.today().isoformat(),
+        "texto": texto,
+        "advertencia": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
+    }
+    _drafts.append(draft)
+    _next_id += 1
+    return draft

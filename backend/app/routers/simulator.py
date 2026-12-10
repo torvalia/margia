@@ -1,167 +1,153 @@
 """
-/api/simulator — what-if margin simulator.
-Supports product / supplier / category / customer / branch.
-Returns conservative / expected / aggressive scenarios.
-Scenarios are stored in-memory per session (read-only; no DB writes).
+/api/simulator — simulador ¿Qué pasa si...?
+Schema: torvalia. Permite simular por producto, proveedor, categoría, cliente o sucursal.
 """
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
-from app.database import get_db
-from app import policy as pol
+from app.database import get_db, DB_SCHEMA
 from pydantic import BaseModel
-from typing import Optional, Literal
-import uuid
+from typing import Optional
 
 router = APIRouter(prefix="/api/simulator", tags=["simulator"])
 
-# In-memory scenario store (session-scoped, no persistence)
-_scenarios: dict[str, dict] = {}
+
+class SimulationRequest(BaseModel):
+    tipo: str  # "producto" | "proveedor" | "categoria" | "cliente" | "sucursal"
+    id_valor: Optional[str] = None
+    nuevo_precio_pct: Optional[float] = None   # % de cambio en precio
+    nuevo_costo_pct: Optional[float] = None    # % de cambio en costo
+    nuevo_descuento_pct: Optional[float] = None
+    volumen_pct: Optional[float] = None        # % de cambio en volumen
+    meses: int = 3
 
 
-class SimRequest(BaseModel):
-    entity_type: Literal["product", "supplier", "category", "customer", "branch"]
-    entity_value: str
-    new_price_pct_change: Optional[float] = None   # % change to list price
-    new_discount_pct: Optional[float] = None        # new discount %
-    volume_change_pct: Optional[float] = 0.0        # % change in volume
-
-
-class SavedScenario(BaseModel):
-    name: str
-    description: Optional[str] = None
-    request: SimRequest
-    result: dict
-
-
-@router.post("/run")
-async def run_simulation(req: SimRequest, db: AsyncSession = Depends(get_db)):
+@router.get("/options")
+async def get_simulation_options(db: AsyncSession = Depends(get_db)):
     if db is None:
         return {"error": "sin_dato"}
 
-    # Discover sales table
-    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines"]
-    r = await db.execute(text("""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    if not row:
-        return {"error": "sin_dato", "message": "No se encontró tabla de ventas"}
+    productos = await db.execute(text(f"""
+        SELECT product_id::text AS id, name AS label, category
+        FROM {DB_SCHEMA}.products WHERE active = true ORDER BY name LIMIT 100
+    """))
+    proveedores = await db.execute(text(f"""
+        SELECT supplier_id::text AS id, name AS label FROM {DB_SCHEMA}.suppliers ORDER BY name
+    """))
+    categorias = await db.execute(text(f"""
+        SELECT DISTINCT category AS id, category AS label FROM {DB_SCHEMA}.products ORDER BY category
+    """))
+    clientes = await db.execute(text(f"""
+        SELECT customer_id::text AS id, name AS label FROM {DB_SCHEMA}.customers ORDER BY name LIMIT 100
+    """))
+    sucursales = await db.execute(text(f"""
+        SELECT warehouse_id::text AS id, name AS label FROM {DB_SCHEMA}.warehouses ORDER BY name
+    """))
 
-    tname = row[0]
-    r2 = await db.execute(text("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=:t"), {"t": tname})
-    cols = [c[0] for c in r2.fetchall()]
-
-    def find(kws):
-        for c in cols:
-            if any(k in c.lower() for k in kws):
-                return c
-        return None
-
-    price_col = find(["precio_venta","precio","price","total","importe","revenue"])
-    cost_col = find(["costo","cost"])
-    date_col = find(["fecha","date"])
-    entity_cols = {
-        "product": find(["producto","product","sku"]),
-        "supplier": find(["proveedor","supplier"]),
-        "category": find(["categoria","category","familia"]),
-        "customer": find(["cliente","customer"]),
-        "branch": find(["sucursal","branch","tienda"]),
+    return {
+        "productos": [dict(r) for r in productos.mappings().all()],
+        "proveedores": [dict(r) for r in proveedores.mappings().all()],
+        "categorias": [dict(r) for r in categorias.mappings().all()],
+        "clientes": [dict(r) for r in clientes.mappings().all()],
+        "sucursales": [dict(r) for r in sucursales.mappings().all()],
     }
-    entity_col = entity_cols.get(req.entity_type)
-
-    if not entity_col or not price_col or not cost_col:
-        return {"error": "sin_dato", "message": f"Columnas insuficientes para simular '{req.entity_type}'"}
-
-    try:
-        q = f"""
-            SELECT
-                SUM("{price_col}"::numeric) as total_venta,
-                SUM("{cost_col}"::numeric) as total_costo,
-                COUNT(*) as lineas,
-                MAX("{date_col}") as ultimo_dato
-            FROM "{tname}"
-            WHERE "{entity_col}"::text = :val
-        """ + (f' AND "{date_col}" IS NOT NULL' if date_col else "")
-
-        r3 = await db.execute(text(q), {"val": req.entity_value})
-        row = r3.fetchone()
-
-        if not row or row[0] is None:
-            return {"error": "sin_dato", "message": f"No hay datos para {req.entity_type}={req.entity_value}"}
-
-        base_venta = float(row[0] or 0)
-        base_costo = float(row[1] or 0)
-        num_lineas = int(row[2] or 0)
-        ultimo_dato = str(row[3]) if row[3] else None
-
-        base_margin_pct = (base_venta - base_costo) / base_venta * 100 if base_venta else 0
-
-        def _scenario(price_delta_pct, vol_delta_pct, label):
-            new_price = base_venta * (1 + price_delta_pct / 100)
-            new_volume = 1 + vol_delta_pct / 100
-            adj_venta = new_price * new_volume
-            adj_costo = base_costo * new_volume
-            margin = (adj_venta - adj_costo) / adj_venta * 100 if adj_venta else 0
-            margin_amount = adj_venta - adj_costo
-            below_floor = margin < pol.MARGIN_FLOOR_PCT
-            return {
-                "escenario": label,
-                "precio_delta_pct": price_delta_pct,
-                "volumen_delta_pct": vol_delta_pct,
-                "venta_total_mxn": round(adj_venta, 2),
-                "costo_total_mxn": round(adj_costo, 2),
-                "margen_pct": round(margin, 2),
-                "margen_monto_mxn": round(margin_amount, 2),
-                "bajo_piso_politica": below_floor,
-                "piso_politica_pct": pol.MARGIN_FLOOR_PCT,
-                "policy_ref": "§2.1",
-                "currency": "MXN",
-            }
-
-        price_chg = req.new_price_pct_change or 0
-        vol_chg = req.volume_change_pct or 0
-
-        scenarios = [
-            _scenario(price_chg * 0.5, vol_chg * 1.1, "Prudente"),
-            _scenario(price_chg, vol_chg, "Esperado"),
-            _scenario(price_chg * 1.3, vol_chg * 0.9, "Exigente"),
-        ]
-
-        return {
-            "entity_type": req.entity_type,
-            "entity_value": req.entity_value,
-            "base": {
-                "venta_total_mxn": round(base_venta, 2),
-                "costo_total_mxn": round(base_costo, 2),
-                "margen_pct": round(base_margin_pct, 2),
-                "num_lineas": num_lineas,
-                "ultimo_dato": ultimo_dato,
-                "currency": "MXN",
-                "formula": f"(venta - costo) / venta × 100 — tabla {tname}",
-            },
-            "scenarios": scenarios,
-            "simulation": True,
-            "note": "Estimación — los supuestos de volumen son editables. No es una garantía.",
-        }
-    except Exception as e:
-        return {"error": str(e)}
 
 
-@router.get("/scenarios")
-async def list_scenarios():
-    return {"scenarios": list(_scenarios.values())}
+@router.post("/run")
+async def run_simulation(req: SimulationRequest, db: AsyncSession = Depends(get_db)):
+    if db is None:
+        return {"error": "sin_dato"}
 
+    # Build WHERE clause based on tipo
+    where_clause = ""
+    params = {"meses": req.meses}
+    if req.tipo == "producto" and req.id_valor:
+        where_clause = "AND sol.product_id = :id_val"
+        params["id_val"] = int(req.id_valor)
+    elif req.tipo == "proveedor" and req.id_valor:
+        where_clause = "AND p.supplier_id = :id_val"
+        params["id_val"] = int(req.id_valor)
+    elif req.tipo == "categoria" and req.id_valor:
+        where_clause = "AND p.category = :id_val"
+        params["id_val"] = req.id_valor
+    elif req.tipo == "cliente" and req.id_valor:
+        where_clause = "AND so.customer_id = :id_val"
+        params["id_val"] = int(req.id_valor)
+    elif req.tipo == "sucursal" and req.id_valor:
+        where_clause = "AND so.warehouse_id = :id_val"
+        params["id_val"] = int(req.id_valor)
 
-@router.post("/scenarios")
-async def save_scenario(scenario: SavedScenario):
-    sid = str(uuid.uuid4())[:8]
-    _scenarios[sid] = {"id": sid, "name": scenario.name, "description": scenario.description, "result": scenario.result}
-    return {"id": sid, "saved": True}
+    r = await db.execute(text(f"""
+        SELECT
+            COUNT(DISTINCT so.order_id) AS pedidos,
+            SUM(sol.qty) AS unidades,
+            SUM(sol.qty * sol.list_price) AS venta_lista_mxn,
+            SUM(sol.qty * sol.unit_price) AS venta_neta_mxn,
+            SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
+            SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_mxn,
+            SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
+                NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
+            AVG(sol.discount_pct) AS descuento_promedio,
+            MAX(so.order_date) AS ultimo_pedido
+        FROM {DB_SCHEMA}.sales_order_lines sol
+        JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
+        JOIN {DB_SCHEMA}.products p ON p.product_id = sol.product_id
+        WHERE so.status != 'cancelled'
+          AND so.order_date >= (SELECT MAX(order_date) FROM {DB_SCHEMA}.sales_orders)
+                                - INTERVAL '1 month' * :meses
+          {where_clause}
+    """), params)
+    base = r.mappings().fetchone()
 
+    venta = float(base["venta_neta_mxn"] or 0)
+    costo = float(base["costo_total_mxn"] or 0)
+    margen = float(base["margen_mxn"] or 0)
+    unidades = float(base["unidades"] or 0)
 
-@router.delete("/scenarios/{sid}")
-async def delete_scenario(sid: str):
-    _scenarios.pop(sid, None)
-    return {"deleted": sid}
+    # Apply simulation factors
+    precio_factor = 1 + (req.nuevo_precio_pct or 0) / 100
+    costo_factor = 1 + (req.nuevo_costo_pct or 0) / 100
+    desc_impact = (req.nuevo_descuento_pct or 0) / 100 * venta
+    vol_factor = 1 + (req.volumen_pct or 0) / 100
+
+    sim_venta = (venta * precio_factor - desc_impact) * vol_factor
+    sim_costo = costo * costo_factor * vol_factor
+    sim_margen = sim_venta - sim_costo
+    sim_margen_pct = sim_margen / sim_venta * 100 if sim_venta else 0
+
+    # Ranges: conservative / expected / optimistic
+    return {
+        "base": {
+            "pedidos": base["pedidos"],
+            "unidades": int(unidades),
+            "venta_neta_mxn": venta,
+            "costo_total_mxn": costo,
+            "margen_mxn": margen,
+            "margen_pct": float(base["margen_pct"] or 0),
+            "descuento_promedio": float(base["descuento_promedio"] or 0),
+            "periodo_meses": req.meses,
+            "ultimo_pedido": str(base["ultimo_pedido"])[:10] if base["ultimo_pedido"] else None,
+        },
+        "simulado": {
+            "venta_neta_mxn": round(sim_venta, 2),
+            "costo_total_mxn": round(sim_costo, 2),
+            "margen_mxn": round(sim_margen, 2),
+            "margen_pct": round(sim_margen_pct, 2),
+            "delta_margen_mxn": round(sim_margen - margen, 2),
+            "delta_margen_pct_puntos": round(sim_margen_pct - float(base["margen_pct"] or 0), 2),
+        },
+        "rangos": {
+            "prudente": {"margen_mxn": round(sim_margen * 0.85, 2), "margen_pct": round(sim_margen_pct * 0.85 / sim_margen_pct * sim_margen_pct if sim_margen_pct else 0, 2)},
+            "esperado": {"margen_mxn": round(sim_margen, 2), "margen_pct": round(sim_margen_pct, 2)},
+            "exigente": {"margen_mxn": round(sim_margen * 1.15, 2), "margen_pct": round(sim_margen_pct * 1.15 / sim_margen_pct * sim_margen_pct if sim_margen_pct else 0, 2)},
+        },
+        "supuestos": {
+            "cambio_precio_pct": req.nuevo_precio_pct or 0,
+            "cambio_costo_pct": req.nuevo_costo_pct or 0,
+            "descuento_adicional_pct": req.nuevo_descuento_pct or 0,
+            "cambio_volumen_pct": req.volumen_pct or 0,
+        },
+        "formula": "margen_sim = (venta * factor_precio - impacto_descuento) * factor_volumen - costo * factor_costo * factor_volumen",
+        "advertencia": "Proyección estimada. Supuestos editables. No es garantía de resultado.",
+        "fuente": f"torvalia.sales_order_lines + sales_orders (últimos {req.meses} meses desde último dato)",
+    }

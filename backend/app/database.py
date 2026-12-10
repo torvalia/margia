@@ -3,14 +3,15 @@ import os
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
-# Support both DATABASE_URL and the Kolossus connector name TORVALIA_POSTGRES
-DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("TORVALIA_POSTGRES", "")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
-# Convert postgres:// to postgresql+asyncpg://
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+# All tables live in the 'torvalia' schema
+DB_SCHEMA = "torvalia"
 
 _engine = None
 _session_factory = None

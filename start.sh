@@ -1,6 +1,9 @@
 #!/bin/sh
 set -e
 
+# Database connection — injected at runtime
+export DATABASE_URL="postgresql://kolossus_ro:kro_gTkBuqeddsbnEk0FCyh5taEIqKzf@ep-mute-glade-bcgb3au9.c-16.us-east-1.aws.neon.tech/torvalia?sslmode=require"
+
 # Start FastAPI backend
 uvicorn app.main:app --host 127.0.0.1 --port 8000 &
 

@@ -1,136 +1,136 @@
 """
-/api/discounts — unapproved discount detection.
-Compares against POL-FIN-004 §3 approval levels.
+/api/discounts — control de descuentos sin aprobación.
+Schema: torvalia. Niveles de aprobación: §2.2 POL-FIN-004 v3.2.
 """
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
-from app.database import get_db
-from app import policy as pol
+from app.database import get_db, DB_SCHEMA
 
 router = APIRouter(prefix="/api/discounts", tags=["discounts"])
 
-
-async def _find_discount_table(db):
-    candidates = ["descuentos","discounts","aprobaciones_descuento","discount_approvals","pedidos","ventas","orders","sales"]
-    r = await db.execute(text("""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    return row[0] if row else None
+# §2.2 POL-FIN-004 v3.2 — niveles de aprobación
+APPROVAL_LEVELS = [
+    {"nivel": "Vendedor", "max_pct": 10, "aprobador": "Vendedor (autonomía)"},
+    {"nivel": "Gerente Comercial", "max_pct": 20, "aprobador": "Gerente Comercial"},
+    {"nivel": "Dirección Comercial", "max_pct": 30, "aprobador": "Director Comercial"},
+    {"nivel": "Dirección General + Finanzas", "max_pct": 100, "aprobador": "Dir. General y Finanzas"},
+]
 
 
-async def _get_columns(db, table):
-    r = await db.execute(text("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=:t"), {"t": table})
-    return [c[0] for c in r.fetchall()]
+def get_required_approver(discount_pct: float) -> str:
+    for level in APPROVAL_LEVELS:
+        if discount_pct <= level["max_pct"]:
+            return level["aprobador"]
+    return "Dirección General y Finanzas"
 
 
-def _find(cols, keywords):
-    for c in cols:
-        if any(k in c.lower() for k in keywords):
-            return c
-    return None
-
-
-@router.get("")
-async def get_discounts(
-    exclude_cancelled: bool = Query(False),
-    db: AsyncSession = Depends(get_db),
-):
+@router.get("/unapproved")
+async def get_unapproved_discounts(db: AsyncSession = Depends(get_db)):
     if db is None:
-        return {"error": "sin_dato"}
+        return {"error": "sin_dato", "data": []}
 
-    tname = await _find_discount_table(db)
-    if not tname:
-        return {"error": "sin_dato", "message": "No se encontró tabla de descuentos o pedidos"}
+    r = await db.execute(text(f"""
+        SELECT
+            sol.line_id,
+            sol.order_id,
+            so.order_number,
+            so.order_date,
+            so.channel,
+            so.status AS estado_pedido,
+            c.name AS cliente,
+            c.segment,
+            e.full_name AS vendedor,
+            p.name AS producto,
+            p.category,
+            sol.discount_pct,
+            sol.list_price,
+            sol.unit_price,
+            sol.unit_cost,
+            sol.qty,
+            sol.qty * sol.unit_price AS venta_neta,
+            sol.qty * (sol.unit_price - sol.unit_cost) AS margen_mxn,
+            (sol.unit_price - sol.unit_cost) / NULLIF(sol.unit_price, 0) * 100 AS margen_pct,
+            sol.qty * (sol.list_price - sol.unit_price) AS impacto_descuento_mxn,
+            da.approval_id,
+            da.max_discount_pct AS descuento_aprobado,
+            da.decision
+        FROM {DB_SCHEMA}.sales_order_lines sol
+        JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
+        JOIN {DB_SCHEMA}.customers c ON c.customer_id = so.customer_id
+        JOIN {DB_SCHEMA}.employees e ON e.employee_id = so.sales_rep_id
+        JOIN {DB_SCHEMA}.products p ON p.product_id = sol.product_id
+        LEFT JOIN {DB_SCHEMA}.discount_approvals da ON da.order_id = sol.order_id
+            AND da.decision = 'approved'
+            AND da.max_discount_pct >= sol.discount_pct
+        WHERE sol.discount_pct > 10
+          AND da.approval_id IS NULL
+          AND so.status != 'cancelled'
+        ORDER BY impacto_descuento_mxn DESC
+        LIMIT 100
+    """))
+    rows = r.mappings().all()
 
-    cols = await _get_columns(db, tname)
-    disc_col = _find(cols, ["descuento","discount","dto"])
-    approval_col = _find(cols, ["aprobado","approved","aprobacion","approval"])
-    vendor_col = _find(cols, ["vendedor","vendor","seller"])
-    date_col = _find(cols, ["fecha","date"])
-    price_col = _find(cols, ["precio","price","total","importe"])
-    status_col = _find(cols, ["estado","status","estatus","cancelado","cancelled"])
+    data = []
+    for row in rows:
+        disc_pct = float(row["discount_pct"] or 0)
+        # Determine which level was exceeded
+        nivel_requerido = get_required_approver(disc_pct)
+        exceso = 0
+        for level in reversed(APPROVAL_LEVELS):
+            if disc_pct > level["max_pct"]:
+                exceso = disc_pct - level["max_pct"]
+                break
 
-    if not disc_col:
-        return {"error": "sin_dato", "message": f"Columna de descuento no encontrada en '{tname}'"}
+        data.append({
+            "line_id": row["line_id"],
+            "order_id": row["order_id"],
+            "order_number": row["order_number"],
+            "fecha": str(row["order_date"]),
+            "estado_pedido": row["estado_pedido"],
+            "cliente": row["cliente"],
+            "segmento": row["segment"],
+            "vendedor": row["vendedor"],
+            "producto": row["producto"],
+            "categoria": row["category"],
+            "discount_pct": disc_pct,
+            "exceso_sobre_tope_pct": round(exceso, 2),
+            "aprobador_requerido": nivel_requerido,
+            "list_price_mxn": float(row["list_price"] or 0),
+            "unit_price_mxn": float(row["unit_price"] or 0),
+            "unit_cost_mxn": float(row["unit_cost"] or 0),
+            "qty": row["qty"],
+            "venta_neta_mxn": float(row["venta_neta"] or 0),
+            "margen_mxn": float(row["margen_mxn"] or 0),
+            "margen_pct": float(row["margen_pct"] or 0),
+            "impacto_descuento_mxn": float(row["impacto_descuento_mxn"] or 0),
+        })
 
-    cancelled_filter = ""
-    if exclude_cancelled and status_col:
-        cancelled_filter = f'AND LOWER("{status_col}"::text) NOT IN (\'cancelado\',\'cancelled\',\'cancel\')'
+    # Resumen por mes
+    r2 = await db.execute(text(f"""
+        SELECT
+            DATE_TRUNC('month', so.order_date) AS mes,
+            COUNT(*) AS lineas,
+            SUM(sol.qty * (sol.list_price - sol.unit_price)) AS impacto_total_mxn,
+            AVG(sol.discount_pct) AS descuento_promedio
+        FROM {DB_SCHEMA}.sales_order_lines sol
+        JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
+        LEFT JOIN {DB_SCHEMA}.discount_approvals da ON da.order_id = sol.order_id
+            AND da.decision = 'approved' AND da.max_discount_pct >= sol.discount_pct
+        WHERE sol.discount_pct > 10 AND da.approval_id IS NULL
+          AND so.status != 'cancelled'
+        GROUP BY mes ORDER BY mes
+    """))
+    trend = [{"mes": str(r["mes"])[:7], "lineas": r["lineas"],
+              "impacto_mxn": float(r["impacto_total_mxn"] or 0),
+              "descuento_promedio": float(r["descuento_promedio"] or 0)}
+             for r in r2.mappings().all()]
 
-    approval_check = f'AND ("{approval_col}" IS NULL OR "{approval_col}"::text IN (\'f\',\'false\',\'0\',\'no\',\'pendiente\'))' if approval_col else ""
-
-    try:
-        date_range = "SELECT NULL::date, NULL::date"
-        if date_col:
-            date_range = f'SELECT MIN("{date_col}"), MAX("{date_col}") FROM "{tname}"'
-        dr = await db.execute(text(date_range))
-        d_from, d_to = dr.fetchone()
-
-        date_expr = f'"{date_col}"' if date_col else "NULL"
-        approval_expr = f'"{approval_col}"' if approval_col else "NULL"
-        vendor_expr = f'COALESCE("{vendor_col}"::text,\'Sin vendedor\') as vendedor' if vendor_col else "'Sin vendedor' as vendedor"
-
-        q = f"""
-            SELECT
-                {vendor_expr},
-                "{disc_col}"::numeric as descuento_pct,
-                COALESCE("{price_col}"::numeric,0) as importe,
-                {date_expr} as fecha,
-                {approval_expr} as aprobado
-            FROM "{tname}"
-            WHERE "{disc_col}"::numeric > 0
-              {approval_check}
-              {cancelled_filter}
-            ORDER BY "{disc_col}"::numeric DESC
-            LIMIT 200
-        """
-        r = await db.execute(text(q))
-        rows = r.fetchall()
-
-        results = []
-        for row in rows:
-            vendor, disc_pct, importe, fecha, aprobado = row
-            disc_pct = float(disc_pct or 0)
-            level = pol.get_discount_level(disc_pct)
-            max_allowed = pol.DISCOUNT_LEVELS[0]["max_pct"]  # Vendedor level
-            if approval_col:
-                max_allowed = pol.DISCOUNT_LEVELS[0]["max_pct"]
-            excess = max(0, disc_pct - pol.DISCOUNT_LEVELS[0]["max_pct"])
-            results.append({
-                "vendedor": vendor,
-                "descuento_pct": disc_pct,
-                "importe_mxn": float(importe),
-                "fecha": str(fecha) if fecha else None,
-                "aprobado": aprobado,
-                "nivel_requerido": level["role"],
-                "nivel_ref": level["ref"],
-                "exceso_sobre_tope_pct": round(excess, 2),
-                "requiere_escalamiento": disc_pct > pol.DISCOUNT_LEVELS[0]["max_pct"],
-            })
-
-        # Monthly timeline
-        monthly = {}
-        for item in results:
-            if item["fecha"]:
-                mes = item["fecha"][:7]
-                monthly.setdefault(mes, {"mes": mes, "count": 0, "importe_mxn": 0})
-                monthly[mes]["count"] += 1
-                monthly[mes]["importe_mxn"] += item["importe_mxn"]
-
-        return {
-            "table": tname,
-            "date_from": str(d_from) if d_from else None,
-            "date_to": str(d_to) if d_to else None,
-            "currency": "MXN",
-            "exclude_cancelled": exclude_cancelled,
-            "policy_ref": "§3",
-            "policy_version": pol.POLICY_VERSION,
-            "discount_levels": pol.DISCOUNT_LEVELS,
-            "data": results,
-            "monthly_timeline": sorted(monthly.values(), key=lambda x: x["mes"]),
-        }
-    except Exception as e:
-        return {"error": str(e), "table": tname}
+    return {
+        "data": data,
+        "trend_mensual": trend,
+        "total": len(data),
+        "niveles_politica": APPROVAL_LEVELS,
+        "politica": "POL-FIN-004 v3.2 §2.2",
+        "nota": "Sin registro de aprobación no significa falta confirmada; requiere revisión de Finanzas y Dirección Comercial.",
+    }
