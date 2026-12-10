@@ -1,194 +1,153 @@
 """
-/api/simulator — what-if margin simulator.
-Supports product / supplier / category / customer / branch.
-Returns conservative / expected / aggressive scenarios.
-Scenarios are stored in-memory per session (read-only; no DB writes).
+/api/simulator — what-if simulation for price/discount changes.
+Uses real TORVALIA schema.
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from app.database import get_db
-from app import policy as pol
-from pydantic import BaseModel
-from typing import Optional, Literal
-import uuid
+from typing import Optional
+from datetime import date
 
 router = APIRouter(prefix="/api/simulator", tags=["simulator"])
 
-DB_SCHEMA = "torvalia"
-
-_scenarios: dict[str, dict] = {}
-
-
-class SimRequest(BaseModel):
-    entity_type: Literal["product", "supplier", "category", "customer", "branch"]
-    entity_value: str
-    new_price_pct_change: Optional[float] = None
-    new_discount_pct: Optional[float] = None
-    volume_change_pct: Optional[float] = 0.0
-
-
-class SavedScenario(BaseModel):
-    name: str
-    description: Optional[str] = None
-    request: SimRequest
-    result: dict
+# In-memory scenario store (per process, resets on restart — by design for read-only app)
+_scenarios: dict = {}
+_scenario_counter = 0
 
 
 @router.get("/options")
-async def get_options(entity_type: str, db: AsyncSession = Depends(get_db)):
-    """Return distinct values for the given entity type."""
+async def get_options(
+    entity_type: str = Query(..., description="product|category|customer|branch|supplier|vendor"),
+    db: AsyncSession = Depends(get_db),
+):
     if db is None:
-        return {"options": [], "error": "sin_dato"}
+        return {"error": "sin_base", "options": []}
 
-    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines","sales_order_lines"]
-    r = await db.execute(text(f"""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='{DB_SCHEMA}' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    if not row:
-        return {"options": [], "error": "sin_dato"}
-
-    tname = row[0]
-    r2 = await db.execute(text(f"SELECT column_name FROM information_schema.columns WHERE table_schema='{DB_SCHEMA}' AND table_name=:t"), {"t": tname})
-    cols = [c[0] for c in r2.fetchall()]
-
-    def find(kws):
-        for c in cols:
-            if any(k in c.lower() for k in kws):
-                return c
-        return None
-
-    entity_col_map = {
-        "product": find(["producto","product","sku","product_name","item"]),
-        "supplier": find(["proveedor","supplier","vendor","supplier_name"]),
-        "category": find(["categoria","category","familia","product_category"]),
-        "customer": find(["cliente","customer","client","customer_name"]),
-        "branch": find(["sucursal","branch","tienda","location"]),
+    OPTION_QUERIES = {
+        "product": "SELECT DISTINCT name FROM torvalia.products WHERE active = true ORDER BY name LIMIT 200",
+        "category": "SELECT DISTINCT category FROM torvalia.products WHERE category IS NOT NULL ORDER BY category",
+        "customer": "SELECT DISTINCT name FROM torvalia.customers WHERE status = 'active' ORDER BY name LIMIT 200",
+        "branch": "SELECT DISTINCT name FROM torvalia.warehouses ORDER BY name",
+        "supplier": "SELECT DISTINCT name FROM torvalia.suppliers ORDER BY name",
+        "vendor": "SELECT DISTINCT full_name FROM torvalia.employees ORDER BY full_name",
     }
-    col = entity_col_map.get(entity_type)
-    if not col:
-        return {"options": [], "error": f"No se encontró columna para '{entity_type}'"}
+
+    q = OPTION_QUERIES.get(entity_type)
+    if not q:
+        return {"error": f"entity_type '{entity_type}' no válido", "options": []}
 
     try:
-        r3 = await db.execute(text(f'SELECT DISTINCT "{col}"::text FROM {DB_SCHEMA}."{tname}" WHERE "{col}" IS NOT NULL ORDER BY 1 LIMIT 200'))
-        return {"options": [row[0] for row in r3.fetchall()], "entity_type": entity_type, "column": col, "table": tname}
+        r = await db.execute(text(q))
+        options = [row[0] for row in r.fetchall() if row[0]]
+        return {"entity_type": entity_type, "options": options, "total": len(options)}
     except Exception as e:
-        return {"options": [], "error": str(e)}
+        return {"error": str(e), "options": []}
 
 
 @router.post("/run")
-async def run_simulation(req: SimRequest, db: AsyncSession = Depends(get_db)):
+async def run_simulation(
+    entity_type: str = Query(...),
+    entity_value: str = Query(...),
+    new_price_pct: Optional[float] = Query(None, description="% change in price, e.g. 5.0 means +5%"),
+    new_discount_pct: Optional[float] = Query(None, description="New discount cap in %, e.g. 10.0"),
+    volume_assumption: float = Query(1.0, description="Volume multiplier, e.g. 0.95 for -5% volume"),
+    db: AsyncSession = Depends(get_db),
+):
     if db is None:
-        return {"error": "sin_dato"}
+        return {"error": "sin_base"}
 
-    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines","sales_order_lines"]
-    r = await db.execute(text(f"""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='{DB_SCHEMA}' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    if not row:
-        return {"error": "sin_dato", "message": "No se encontró tabla de ventas"}
-
-    tname = row[0]
-    r2 = await db.execute(text(f"SELECT column_name FROM information_schema.columns WHERE table_schema='{DB_SCHEMA}' AND table_name=:t"), {"t": tname})
-    cols = [c[0] for c in r2.fetchall()]
-
-    def find(kws):
-        for c in cols:
-            if any(k in c.lower() for k in kws):
-                return c
-        return None
-
-    price_col = find(["unit_price","precio_venta","precio","price","total","importe","revenue"])
-    cost_col = find(["unit_cost","costo","cost"])
-    date_col = find(["fecha","date","order_date","created_at"])
-    entity_cols = {
-        "product": find(["producto","product","sku","product_name"]),
-        "supplier": find(["proveedor","supplier","supplier_name"]),
-        "category": find(["categoria","category","familia","product_category"]),
-        "customer": find(["cliente","customer","customer_name"]),
-        "branch": find(["sucursal","branch","tienda","location"]),
+    ENTITY_FILTERS = {
+        "product": ("p.name", "JOIN torvalia.products p ON p.product_id = sol.product_id JOIN torvalia.sales_orders so ON so.order_id = sol.order_id"),
+        "category": ("p.category", "JOIN torvalia.products p ON p.product_id = sol.product_id JOIN torvalia.sales_orders so ON so.order_id = sol.order_id"),
+        "customer": ("c.name", "JOIN torvalia.sales_orders so ON so.order_id = sol.order_id JOIN torvalia.customers c ON c.customer_id = so.customer_id"),
+        "branch": ("w.name", "JOIN torvalia.sales_orders so ON so.order_id = sol.order_id JOIN torvalia.warehouses w ON w.warehouse_id = so.warehouse_id"),
+        "supplier": ("s.name", "JOIN torvalia.products p ON p.product_id = sol.product_id JOIN torvalia.suppliers s ON s.supplier_id = p.supplier_id JOIN torvalia.sales_orders so ON so.order_id = sol.order_id"),
+        "vendor": ("e.full_name", "JOIN torvalia.sales_orders so ON so.order_id = sol.order_id JOIN torvalia.employees e ON e.employee_id = so.sales_rep_id"),
     }
-    entity_col = entity_cols.get(req.entity_type)
 
-    if not entity_col or not price_col or not cost_col:
-        return {"error": "sin_dato", "message": f"Columnas insuficientes para simular '{req.entity_type}'. Encontradas: price={price_col}, cost={cost_col}, entity={entity_col}"}
+    cfg = ENTITY_FILTERS.get(entity_type)
+    if not cfg:
+        return {"error": f"entity_type '{entity_type}' no válido"}
+
+    filter_col, joins = cfg
 
     try:
-        date_filter = f'AND "{date_col}" IS NOT NULL' if date_col else ""
-        q = f"""
+        # Baseline metrics
+        base_r = await db.execute(text(f"""
             SELECT
-                SUM("{price_col}"::numeric) as total_venta,
-                SUM("{cost_col}"::numeric) as total_costo,
-                COUNT(*) as lineas,
-                MAX("{date_col}") as ultimo_dato
-            FROM {DB_SCHEMA}."{tname}"
-            WHERE "{entity_col}"::text = :val
-            {date_filter}
-        """
+                ROUND(SUM(sol.unit_price * sol.qty), 2) as revenue,
+                ROUND(SUM(sol.unit_cost * sol.qty), 2) as cost,
+                ROUND(SUM(sol.unit_price * sol.qty - sol.unit_cost * sol.qty), 2) as margin_abs,
+                ROUND(SUM(sol.unit_price * sol.qty - sol.unit_cost * sol.qty) / NULLIF(SUM(sol.unit_price * sol.qty), 0) * 100, 2) as margin_pct,
+                ROUND(AVG(sol.discount_pct) * 100, 2) as avg_discount_pct,
+                COUNT(*) as num_lines,
+                SUM(sol.qty) as total_units,
+                MAX(so.order_date) as last_date
+            FROM torvalia.sales_order_lines sol
+            {joins}
+            WHERE {filter_col}::text = :val
+        """), {"val": entity_value})
 
-        r3 = await db.execute(text(q), {"val": req.entity_value})
-        row = r3.fetchone()
+        base = base_r.fetchone()
+        if not base or not base[0]:
+            return {"error": "sin_dato", "message": f"No se encontraron datos para {entity_type}='{entity_value}'"}
 
-        if not row or row[0] is None:
-            return {"error": "sin_dato", "message": f"No hay datos para {req.entity_type}='{req.entity_value}'"}
+        base_rev = float(base[0])
+        base_cost = float(base[1])
+        base_margin_abs = float(base[2])
+        base_margin_pct = float(base[3]) if base[3] else 0
+        base_avg_disc = float(base[4]) if base[4] else 0
 
-        base_venta = float(row[0] or 0)
-        base_costo = float(row[1] or 0)
-        num_lineas = int(row[2] or 0)
-        ultimo_dato = str(row[3]) if row[3] else None
+        # Simulate scenarios
+        price_mult = 1 + (new_price_pct or 0) / 100
+        disc_reduction = (base_avg_disc - (new_discount_pct or base_avg_disc)) / 100 if new_discount_pct is not None else 0
 
-        base_margin_pct = (base_venta - base_costo) / base_venta * 100 if base_venta else 0
-
-        def _scenario(price_delta_pct, vol_delta_pct, label):
-            new_price = base_venta * (1 + price_delta_pct / 100)
-            new_volume = 1 + vol_delta_pct / 100
-            adj_venta = new_price * new_volume
-            adj_costo = base_costo * new_volume
-            margin = (adj_venta - adj_costo) / adj_venta * 100 if adj_venta else 0
-            margin_amount = adj_venta - adj_costo
-            below_floor = margin < pol.MARGIN_FLOOR_PCT
-            return {
-                "escenario": label,
-                "precio_delta_pct": round(price_delta_pct, 2),
-                "volumen_delta_pct": round(vol_delta_pct, 2),
-                "venta_total_mxn": round(adj_venta, 2),
-                "costo_total_mxn": round(adj_costo, 2),
-                "margen_pct": round(margin, 2),
-                "margen_monto_mxn": round(margin_amount, 2),
-                "bajo_piso_politica": below_floor,
-                "piso_politica_pct": pol.MARGIN_FLOOR_PCT,
-                "policy_ref": "§2.1",
-                "currency": "MXN",
-            }
-
-        price_chg = req.new_price_pct_change or 0
-        vol_chg = req.volume_change_pct or 0
-
-        scenarios = [
-            _scenario(price_chg * 0.5, vol_chg * 1.1, "Prudente"),
-            _scenario(price_chg, vol_chg, "Esperado"),
-            _scenario(price_chg * 1.3, vol_chg * 0.9, "Exigente"),
-        ]
+        scenarios = []
+        for label, vol_mult, p_mult in [
+            ("Prudente", volume_assumption * 0.95, price_mult * 0.98),
+            ("Esperado", volume_assumption, price_mult),
+            ("Exigente", volume_assumption * 1.05, price_mult * 1.02),
+        ]:
+            new_rev = base_rev * p_mult * vol_mult + base_rev * disc_reduction * vol_mult
+            new_cost = base_cost * vol_mult
+            new_margin_abs = new_rev - new_cost
+            new_margin_pct = new_margin_abs / new_rev * 100 if new_rev else 0
+            scenarios.append({
+                "scenario": label,
+                "volume_mult": round(vol_mult, 3),
+                "price_mult": round(p_mult, 3),
+                "new_revenue_mxn": round(new_rev, 2),
+                "new_cost_mxn": round(new_cost, 2),
+                "new_margin_abs_mxn": round(new_margin_abs, 2),
+                "new_margin_pct": round(new_margin_pct, 2),
+                "delta_margin_abs_mxn": round(new_margin_abs - base_margin_abs, 2),
+                "delta_margin_pct": round(new_margin_pct - base_margin_pct, 2),
+            })
 
         return {
-            "entity_type": req.entity_type,
-            "entity_value": req.entity_value,
-            "base": {
-                "venta_total_mxn": round(base_venta, 2),
-                "costo_total_mxn": round(base_costo, 2),
-                "margen_pct": round(base_margin_pct, 2),
-                "num_lineas": num_lineas,
-                "ultimo_dato": ultimo_dato,
-                "currency": "MXN",
-                "formula": f"(venta - costo) / venta × 100 — {DB_SCHEMA}.{tname}, columnas {price_col} / {cost_col}",
+            "entity_type": entity_type,
+            "entity_value": entity_value,
+            "today": str(date.today()),
+            "last_data_date": str(base[7]) if base[7] else None,
+            "inputs": {
+                "new_price_pct": new_price_pct,
+                "new_discount_pct": new_discount_pct,
+                "volume_assumption": volume_assumption,
+            },
+            "baseline": {
+                "revenue_mxn": base_rev,
+                "cost_mxn": base_cost,
+                "margin_abs_mxn": base_margin_abs,
+                "margin_pct": base_margin_pct,
+                "avg_discount_pct": base_avg_disc,
+                "num_lines": int(base[5]) if base[5] else 0,
+                "total_units": float(base[6]) if base[6] else 0,
             },
             "scenarios": scenarios,
-            "simulation": True,
-            "note": "Estimación — los supuestos de volumen son editables. No es una garantía.",
+            "currency": "MXN",
+            "source_tables": "torvalia.sales_order_lines + sales_orders",
+            "note": "Estimación — los escenarios son proyecciones, no garantías. Revisa los supuestos antes de usar.",
         }
     except Exception as e:
         return {"error": str(e)}
@@ -196,17 +155,18 @@ async def run_simulation(req: SimRequest, db: AsyncSession = Depends(get_db)):
 
 @router.get("/scenarios")
 async def list_scenarios():
-    return {"scenarios": list(_scenarios.values())}
+    return {"scenarios": list(_scenarios.values()), "total": len(_scenarios)}
 
 
-@router.post("/scenarios")
-async def save_scenario(scenario: SavedScenario):
-    sid = str(uuid.uuid4())[:8]
-    _scenarios[sid] = {"id": sid, "name": scenario.name, "description": scenario.description, "result": scenario.result}
-    return {"id": sid, "saved": True}
-
-
-@router.delete("/scenarios/{sid}")
-async def delete_scenario(sid: str):
-    _scenarios.pop(sid, None)
-    return {"deleted": sid}
+@router.post("/scenarios/save")
+async def save_scenario(name: str = Query(...), entity_type: str = Query(...), entity_value: str = Query(...)):
+    global _scenario_counter
+    _scenario_counter += 1
+    _scenarios[str(_scenario_counter)] = {
+        "id": str(_scenario_counter),
+        "name": name,
+        "entity_type": entity_type,
+        "entity_value": entity_value,
+        "saved_at": str(date.today()),
+    }
+    return {"saved": True, "id": str(_scenario_counter)}

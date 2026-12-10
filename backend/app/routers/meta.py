@@ -1,114 +1,128 @@
 """
 /api/meta — schema introspection and data freshness.
-Returns tables, row counts, and latest date per table.
 """
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from app.database import get_db
-import os
 from datetime import date
 
 router = APIRouter(prefix="/api/meta", tags=["meta"])
 
 DB_SCHEMA = "torvalia"
 
+DATE_COLS = {
+    "sales_orders": "order_date",
+    "invoices": "invoice_date",
+    "payments": "payment_date",
+    "product_cost_history": "effective_date",
+    "discount_approvals": "requested_at",
+    "purchase_orders": "order_date",
+    "support_tickets": "opened_at",
+    "credit_limit_changes": "changed_at",
+    "shipments": "ship_date",
+    "stockout_events": "start_date",
+}
+
 
 @router.get("/tables")
-async def list_tables(db: AsyncSession = Depends(get_db)):
+async def get_tables(db: AsyncSession = Depends(get_db)):
     if db is None:
-        return {"error": "sin_dato", "message": "DATABASE_URL no configurado"}
+        return {"error": "sin_base", "tables": [], "db_available": False}
+
     try:
-        result = await db.execute(text(f"""
-            SELECT
-                t.table_name,
-                COALESCE(s.n_live_tup, 0) AS row_count
+        r = await db.execute(text(f"""
+            SELECT t.table_name,
+                   (SELECT COUNT(*) FROM information_schema.columns c
+                    WHERE c.table_schema = '{DB_SCHEMA}' AND c.table_name = t.table_name) as col_count
             FROM information_schema.tables t
-            LEFT JOIN pg_stat_user_tables s ON s.relname = t.table_name AND s.schemaname = '{DB_SCHEMA}'
-            WHERE t.table_schema = '{DB_SCHEMA}'
-              AND t.table_type = 'BASE TABLE'
+            WHERE t.table_schema = '{DB_SCHEMA}' AND t.table_type = 'BASE TABLE'
             ORDER BY t.table_name
         """))
-        rows = result.fetchall()
+        table_rows = r.fetchall()
 
-        # For each table, find date columns and get latest date
         tables = []
-        for row in rows:
-            tname, rcount = row
-            # Find date columns
-            dc_result = await db.execute(text(f"""
-                SELECT column_name FROM information_schema.columns
-                WHERE table_schema = '{DB_SCHEMA}' AND table_name = :t
-                  AND data_type IN ('date','timestamp with time zone','timestamp without time zone')
-                LIMIT 1
-            """), {"t": tname})
-            dcol_row = dc_result.fetchone()
-            dcol = dcol_row[0] if dcol_row else None
+        for trow in table_rows:
+            tname = trow[0]
+            col_count = int(trow[1])
 
+            # Row count
+            try:
+                cr = await db.execute(text(f'SELECT COUNT(*) FROM {DB_SCHEMA}."{tname}"'))
+                row_count = cr.scalar() or 0
+            except:
+                row_count = None
+
+            # Last date
             last_date = None
+            dcol = DATE_COLS.get(tname)
             if dcol:
                 try:
                     dr = await db.execute(text(f'SELECT MAX("{dcol}") FROM {DB_SCHEMA}."{tname}"'))
-                    val = dr.scalar()
-                    last_date = str(val)[:10] if val else None
-                except Exception:
+                    last_date = str(dr.scalar()) if dr.scalar() else None
+                except:
                     pass
 
-            # Get all columns for this table
-            col_result = await db.execute(text(f"""
-                SELECT column_name, data_type FROM information_schema.columns
-                WHERE table_schema = '{DB_SCHEMA}' AND table_name = :t
-                ORDER BY ordinal_position
-            """), {"t": tname})
-            cols = [{"name": r[0], "type": r[1]} for r in col_result.fetchall()]
+            # Columns
+            try:
+                colr = await db.execute(text(f"""
+                    SELECT column_name, data_type FROM information_schema.columns
+                    WHERE table_schema = '{DB_SCHEMA}' AND table_name = :t
+                    ORDER BY ordinal_position
+                """), {"t": tname})
+                columns = [{"name": c[0], "type": c[1]} for c in colr.fetchall()]
+            except:
+                columns = []
 
             tables.append({
-                "table": tname,
+                "table_name": tname,
                 "schema": DB_SCHEMA,
-                "row_count": int(rcount or 0),
-                "date_column": dcol,
+                "row_count": row_count,
+                "col_count": col_count,
                 "last_date": last_date,
-                "columns": cols,
+                "date_column": dcol,
+                "columns": columns,
             })
-        return {"tables": tables, "db_available": True, "schema": DB_SCHEMA}
+
+        overall_last = max(
+            (t["last_date"] for t in tables if t["last_date"]),
+            default=None
+        )
+
+        return {
+            "schema": DB_SCHEMA,
+            "today": str(date.today()),
+            "last_data_date": overall_last,
+            "total_tables": len(tables),
+            "db_available": True,
+            "tables": tables,
+        }
     except Exception as e:
-        return {"error": str(e), "db_available": False}
+        return {"error": str(e), "db_available": False, "tables": []}
 
 
 @router.get("/freshness")
-async def freshness(db: AsyncSession = Depends(get_db)):
-    """Return the latest date found across all date columns in all tables."""
+async def get_freshness(db: AsyncSession = Depends(get_db)):
     if db is None:
-        return {"last_data_date": None, "today": str(date.today()), "db_available": False}
+        return {"error": "sin_base", "db_available": False}
+
     try:
-        # Get all tables in torvalia schema
-        result = await db.execute(text(f"""
-            SELECT t.table_name, c.column_name
-            FROM information_schema.tables t
-            JOIN information_schema.columns c ON c.table_name = t.table_name AND c.table_schema = t.table_schema
-            WHERE t.table_schema = '{DB_SCHEMA}'
-              AND t.table_type = 'BASE TABLE'
-              AND c.data_type IN ('date','timestamp with time zone','timestamp without time zone')
-        """))
-        pairs = result.fetchall()
-
-        latest = None
-        for tname, dcol in pairs:
+        dates = {}
+        for tname, dcol in DATE_COLS.items():
             try:
-                dr = await db.execute(text(f'SELECT MAX("{dcol}") FROM {DB_SCHEMA}."{tname}"'))
-                val = dr.scalar()
+                r = await db.execute(text(f'SELECT MAX("{dcol}") FROM {DB_SCHEMA}."{tname}"'))
+                val = r.scalar()
                 if val:
-                    val_str = str(val)[:10]
-                    if latest is None or val_str > latest:
-                        latest = val_str
-            except Exception:
-                continue
+                    dates[tname] = str(val)
+            except:
+                pass
 
+        overall = max(dates.values()) if dates else None
         return {
-            "last_data_date": latest,
             "today": str(date.today()),
+            "last_data_date": overall,
+            "per_table": dates,
             "db_available": True,
-            "schema": DB_SCHEMA,
         }
     except Exception as e:
-        return {"error": str(e), "last_data_date": None, "today": str(date.today()), "db_available": False}
+        return {"error": str(e), "db_available": False}

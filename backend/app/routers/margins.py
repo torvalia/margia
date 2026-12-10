@@ -1,112 +1,110 @@
 """
-/api/margins — margin analysis by entity (vendor, customer, category, branch, product, supplier).
-All calculations: weighted margin = SUM(margin_amount) / SUM(revenue) — not simple average.
+/api/margins — margin analysis by entity.
+Uses real TORVALIA schema: torvalia.sales_order_lines + sales_orders + employees + customers + products + warehouses.
+Weighted margin = SUM(unit_price*qty - unit_cost*qty) / SUM(unit_price*qty) * 100
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from app.database import get_db
-from typing import Optional
 
 router = APIRouter(prefix="/api/margins", tags=["margins"])
 
-DB_SCHEMA = "torvalia"
+ENTITY_QUERIES = {
+    "vendor": {
+        "label": "Vendedor",
+        "group_col": "e.full_name",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+            JOIN torvalia.employees e ON e.employee_id = so.sales_rep_id
+        """,
+        "date_col": "so.order_date",
+    },
+    "customer": {
+        "label": "Cliente",
+        "group_col": "c.name",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+            JOIN torvalia.customers c ON c.customer_id = so.customer_id
+        """,
+        "date_col": "so.order_date",
+    },
+    "category": {
+        "label": "Categoría",
+        "group_col": "p.category",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.products p ON p.product_id = sol.product_id
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+        """,
+        "date_col": "so.order_date",
+    },
+    "branch": {
+        "label": "Sucursal",
+        "group_col": "w.name",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+            JOIN torvalia.warehouses w ON w.warehouse_id = so.warehouse_id
+        """,
+        "date_col": "so.order_date",
+    },
+    "product": {
+        "label": "Producto",
+        "group_col": "p.name",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.products p ON p.product_id = sol.product_id
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+        """,
+        "date_col": "so.order_date",
+    },
+    "supplier": {
+        "label": "Proveedor",
+        "group_col": "s.name",
+        "join": """
+            FROM torvalia.sales_order_lines sol
+            JOIN torvalia.products p ON p.product_id = sol.product_id
+            JOIN torvalia.suppliers s ON s.supplier_id = p.supplier_id
+            JOIN torvalia.sales_orders so ON so.order_id = sol.order_id
+        """,
+        "date_col": "so.order_date",
+    },
+}
 
-
-async def _discover_sales(db):
-    """Return (table_name, col_map) or (None, {})."""
-    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines","sales_order_lines"]
-    r = await db.execute(text(f"""
-        SELECT table_name FROM information_schema.tables
-        WHERE table_schema='{DB_SCHEMA}' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
-    """), {"c": candidates})
-    row = r.fetchone()
-    if not row:
-        return None, {}
-    tname = row[0]
-    r2 = await db.execute(text(f"SELECT column_name FROM information_schema.columns WHERE table_schema='{DB_SCHEMA}' AND table_name=:t"), {"t": tname})
-    cols = [c[0] for c in r2.fetchall()]
-
-    def find(keywords):
-        for c in cols:
-            if any(k in c.lower() for k in keywords):
-                return c
-        return None
-
-    return tname, {
-        "price": find(["unit_price","precio_venta","precio","price","total","importe","revenue"]),
-        "cost": find(["unit_cost","costo","cost"]),
-        "margin": find(["margen","margin"]),
-        "date": find(["fecha","date","order_date","created_at"]),
-        "vendor": find(["vendedor","vendor","seller","sales_rep","rep_name"]),
-        "customer": find(["cliente","customer","client","customer_name"]),
-        "category": find(["categoria","category","cat","familia","family","product_category"]),
-        "branch": find(["sucursal","branch","tienda","store","ubicacion","location"]),
-        "product": find(["producto","product","sku","articulo","product_name","item"]),
-        "supplier": find(["proveedor","supplier","fabricante","vendor_name","supplier_name"]),
-        "quantity": find(["cantidad","qty","quantity","unidades"]),
-        "currency": find(["moneda","currency"]),
-        "discount": find(["descuento","discount","discount_pct"]),
-    }
-
-
-def _margin_expr(col_map):
-    p = col_map.get("price")
-    c = col_map.get("cost")
-    m = col_map.get("margin")
-    if m:
-        return f'ROUND(SUM("{m}"::numeric * COALESCE("{p}"::numeric,1)) / NULLIF(SUM("{p}"::numeric),0) * 100, 2)'
-    if p and c:
-        return f'ROUND(SUM("{p}"::numeric - "{c}"::numeric) / NULLIF(SUM("{p}"::numeric),0) * 100, 2)'
-    return "NULL"
+MARGIN_EXPR = "ROUND(SUM(sol.unit_price * sol.qty - sol.unit_cost * sol.qty) / NULLIF(SUM(sol.unit_price * sol.qty), 0) * 100, 2)"
+REVENUE_EXPR = "ROUND(SUM(sol.unit_price * sol.qty), 2)"
 
 
 @router.get("/summary")
 async def margin_summary(
-    entity: str = Query("vendor", description="vendor|customer|category|branch|product|supplier"),
+    entity: str = Query("vendor"),
     db: AsyncSession = Depends(get_db),
 ):
     if db is None:
-        return {"error": "sin_dato"}
+        return {"error": "sin_base", "message": "Base de datos no disponible"}
 
-    tname, col_map = await _discover_sales(db)
-    if not tname:
-        return {"error": "sin_dato", "message": "No se encontró tabla de ventas reconocible"}
-
-    entity_map = {
-        "vendor": col_map.get("vendor"),
-        "customer": col_map.get("customer"),
-        "category": col_map.get("category"),
-        "branch": col_map.get("branch"),
-        "product": col_map.get("product"),
-        "supplier": col_map.get("supplier"),
-    }
-    group_col = entity_map.get(entity)
-    if not group_col:
-        return {"error": "sin_dato", "message": f"Columna para '{entity}' no encontrada en la tabla '{tname}'"}
-
-    date_col = col_map.get("date")
-    price_col = col_map.get("price")
-    margin_expr = _margin_expr(col_map)
-
-    date_filter = f'WHERE "{date_col}" IS NOT NULL' if date_col else "WHERE 1=1"
-    date_range_q = f'SELECT MIN("{date_col}"), MAX("{date_col}") FROM {DB_SCHEMA}."{tname}"' if date_col else "SELECT NULL, NULL"
+    cfg = ENTITY_QUERIES.get(entity)
+    if not cfg:
+        return {"error": "entidad_invalida", "message": f"Entidad '{entity}' no válida. Opciones: {list(ENTITY_QUERIES.keys())}"}
 
     try:
-        dr = await db.execute(text(date_range_q))
+        dr = await db.execute(text(f"SELECT MIN(so.order_date), MAX(so.order_date) {cfg['join']}"))
         drow = dr.fetchone()
-        date_from, date_to = (str(drow[0]) if drow[0] else None), (str(drow[1]) if drow[1] else None)
+        date_from = str(drow[0]) if drow and drow[0] else None
+        date_to = str(drow[1]) if drow and drow[1] else None
 
         q = f"""
             SELECT
-                COALESCE("{group_col}"::text, 'Sin dato') as entidad,
-                {margin_expr} as margen_pct,
-                ROUND(SUM(COALESCE("{price_col}"::numeric,0)),2) as venta_total_mxn,
+                COALESCE({cfg['group_col']}::text, 'Sin dato') as entidad,
+                {MARGIN_EXPR} as margen_pct,
+                {REVENUE_EXPR} as venta_total_mxn,
                 COUNT(*) as num_lineas,
-                MAX("{date_col}") as ultimo_dato
-            FROM {DB_SCHEMA}."{tname}"
-            {date_filter}
-            GROUP BY "{group_col}"
+                MAX({cfg['date_col']}) as ultimo_dato
+            {cfg['join']}
+            GROUP BY {cfg['group_col']}
             ORDER BY venta_total_mxn DESC NULLS LAST
             LIMIT 50
         """
@@ -114,12 +112,12 @@ async def margin_summary(
         rows = r.fetchall()
         return {
             "entity": entity,
-            "table": tname,
-            "schema": DB_SCHEMA,
+            "label": cfg["label"],
             "date_from": date_from,
             "date_to": date_to,
-            "margin_formula": "SUM(margen_monto)/SUM(precio_venta)*100 — ponderado por venta",
+            "margin_formula": "SUM(unit_price*qty - unit_cost*qty) / SUM(unit_price*qty) × 100 — ponderado por venta",
             "currency": "MXN",
+            "source_tables": "torvalia.sales_order_lines + sales_orders + " + cfg["label"].lower() + "s",
             "data": [
                 {
                     "entidad": row[0],
@@ -132,7 +130,7 @@ async def margin_summary(
             ],
         }
     except Exception as e:
-        return {"error": str(e), "table": tname, "schema": DB_SCHEMA}
+        return {"error": str(e), "entity": entity}
 
 
 @router.get("/trend")
@@ -142,36 +140,21 @@ async def margin_trend(
     db: AsyncSession = Depends(get_db),
 ):
     if db is None:
-        return {"error": "sin_dato"}
+        return {"error": "sin_base"}
 
-    tname, col_map = await _discover_sales(db)
-    if not tname:
-        return {"error": "sin_dato"}
-
-    entity_col_map = {
-        "vendor": col_map.get("vendor"),
-        "customer": col_map.get("customer"),
-        "category": col_map.get("category"),
-        "branch": col_map.get("branch"),
-        "product": col_map.get("product"),
-        "supplier": col_map.get("supplier"),
-    }
-    group_col = entity_col_map.get(entity)
-    date_col = col_map.get("date")
-    price_col = col_map.get("price")
-    margin_expr = _margin_expr(col_map)
-
-    if not group_col or not date_col:
-        return {"error": "sin_dato"}
+    cfg = ENTITY_QUERIES.get(entity)
+    if not cfg:
+        return {"error": "entidad_invalida"}
 
     try:
         q = f"""
             SELECT
-                DATE_TRUNC('month', "{date_col}") as mes,
-                {margin_expr} as margen_pct,
-                ROUND(SUM(COALESCE("{price_col}"::numeric,0)),2) as venta_total_mxn
-            FROM {DB_SCHEMA}."{tname}"
-            WHERE "{group_col}"::text = :val
+                DATE_TRUNC('month', {cfg['date_col']}) as mes,
+                {MARGIN_EXPR} as margen_pct,
+                {REVENUE_EXPR} as venta_total_mxn,
+                COUNT(*) as num_lineas
+            {cfg['join']}
+            WHERE {cfg['group_col']}::text = :val
             GROUP BY 1
             ORDER BY 1
         """
@@ -183,7 +166,12 @@ async def margin_trend(
             "currency": "MXN",
             "margin_formula": "ponderado por venta",
             "data": [
-                {"mes": str(row[0])[:7], "margen_pct": float(row[1]) if row[1] else None, "venta_total_mxn": float(row[2]) if row[2] else None}
+                {
+                    "mes": str(row[0])[:7],
+                    "margen_pct": float(row[1]) if row[1] is not None else None,
+                    "venta_total_mxn": float(row[2]) if row[2] is not None else None,
+                    "num_lineas": int(row[3]),
+                }
                 for row in rows
             ],
         }
