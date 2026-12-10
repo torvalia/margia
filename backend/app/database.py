@@ -1,15 +1,23 @@
 """Database connection — read-only Postgres via DATABASE_URL env var."""
 import os
+import ssl
+import re
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_raw = os.environ.get("DATABASE_URL", "")
 
-# Convert postgres:// to postgresql+asyncpg://
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
-elif DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
+# Strip ?sslmode=... — asyncpg doesn't accept it in the URL; we pass ssl via connect_args
+_use_ssl = "sslmode=require" in _raw or "sslmode=verify" in _raw
+_clean = re.sub(r"[?&]sslmode=[^&]*", "", _raw).rstrip("?&")
+
+# Normalise scheme to postgresql+asyncpg
+if _clean.startswith("postgres://"):
+    DATABASE_URL = _clean.replace("postgres://", "postgresql+asyncpg://", 1)
+elif _clean.startswith("postgresql://"):
+    DATABASE_URL = _clean.replace("postgresql://", "postgresql+asyncpg://", 1)
+else:
+    DATABASE_URL = _clean
 
 _engine = None
 _session_factory = None
@@ -18,12 +26,16 @@ _session_factory = None
 def get_engine():
     global _engine
     if _engine is None and DATABASE_URL:
+        ssl_ctx = ssl.create_default_context() if _use_ssl else False
         _engine = create_async_engine(
             DATABASE_URL,
             echo=False,
             pool_size=5,
             max_overflow=10,
-            connect_args={"server_settings": {"application_name": "margia-readonly"}},
+            connect_args={
+                "ssl": ssl_ctx,
+                "server_settings": {"application_name": "margia-readonly"},
+            },
         )
     return _engine
 
