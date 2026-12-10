@@ -53,17 +53,15 @@ async def test_meta_no_db():
 @pytest.mark.asyncio
 async def test_drafts_create_and_list():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        r = await client.post("/api/drafts", json={
-            "type": "aviso_alza_costo",
-            "title": "Aviso prueba",
-            "body": "Cuerpo del aviso",
-            "created_by": "Analista Test",
-            "role": "Analista",
+        r = await client.post("/api/drafts/aviso-alza-costo", json={
+            "tipo": "aviso_alza_costo",
+            "referencia_id": "1",
+            "notas": "Prueba de aviso",
         })
         assert r.status_code == 200
         did = r.json()["id"]
 
         r2 = await client.get("/api/drafts")
-        assert r.status_code == 200
+        assert r2.status_code == 200
         drafts = r2.json()["drafts"]
         assert any(d["id"] == did for d in drafts)
