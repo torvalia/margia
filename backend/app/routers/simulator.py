@@ -80,7 +80,7 @@ async def run_simulation(
                 ROUND(SUM(sol.unit_cost * sol.qty), 2) as cost,
                 ROUND(SUM(sol.unit_price * sol.qty - sol.unit_cost * sol.qty), 2) as margin_abs,
                 ROUND(SUM(sol.unit_price * sol.qty - sol.unit_cost * sol.qty) / NULLIF(SUM(sol.unit_price * sol.qty), 0) * 100, 2) as margin_pct,
-                ROUND(AVG(sol.discount_pct) * 100, 2) as avg_discount_pct,
+                ROUND(AVG(sol.discount_pct), 2) as avg_discount_pct,
                 COUNT(*) as num_lines,
                 SUM(sol.qty) as total_units,
                 MAX(so.order_date) as last_date

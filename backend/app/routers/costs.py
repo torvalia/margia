@@ -1,6 +1,6 @@
 """
 /api/costs — cost increase detection and management.
-Uses: torvalia.product_cost_history + products + suppliers + sales_order_lines
+Uses LAG() over product_cost_history to find real increases between consecutive entries.
 """
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,28 +22,39 @@ async def get_cost_increases(db: AsyncSession = Depends(get_db)):
 
     try:
         r = await db.execute(text("""
+            WITH ranked AS (
+                SELECT product_id, unit_cost, effective_date,
+                       LAG(unit_cost) OVER (PARTITION BY product_id ORDER BY effective_date) as prev_cost,
+                       LAG(effective_date) OVER (PARTITION BY product_id ORDER BY effective_date) as prev_date
+                FROM torvalia.product_cost_history
+            ),
+            increases AS (
+                SELECT r.product_id,
+                       r.prev_cost, r.unit_cost as new_cost,
+                       r.effective_date, r.prev_date,
+                       ROUND((r.unit_cost - r.prev_cost)/NULLIF(r.prev_cost,0)*100,2) as pct_increase
+                FROM ranked r
+                WHERE r.prev_cost IS NOT NULL
+                  AND r.unit_cost > r.prev_cost * (1 + :threshold / 100.0)
+            )
             SELECT
-                p.product_id,
-                p.name as product_name,
-                p.sku,
-                p.category,
+                p.product_id, p.name, p.sku, p.category,
                 s.name as supplier_name,
-                p.standard_cost as current_std_cost,
-                pch.unit_cost as new_cost,
-                pch.effective_date,
-                ROUND((pch.unit_cost - p.standard_cost) / NULLIF(p.standard_cost, 0) * 100, 2) as pct_increase,
-                p.list_price as current_list_price,
-                ROUND(p.list_price * (p.standard_cost / NULLIF(p.standard_cost,0)), 2) as suggested_list_price,
-                CURRENT_DATE - pch.effective_date::date as days_since_increase,
-                COALESCE(SUM(sol.qty * (pch.unit_cost - sol.unit_cost)) FILTER (WHERE sol.unit_cost < pch.unit_cost AND sol.unit_cost > 0), 0) as absorbed_mxn
-            FROM torvalia.product_cost_history pch
-            JOIN torvalia.products p ON p.product_id = pch.product_id
+                i.prev_cost, i.new_cost, i.effective_date, i.pct_increase,
+                p.list_price,
+                CURRENT_DATE - i.effective_date as days_since,
+                COALESCE(
+                  ROUND(SUM(sol.qty * (i.new_cost - sol.unit_cost))
+                        FILTER (WHERE sol.unit_cost BETWEEN i.prev_cost AND i.new_cost), 2),
+                  0
+                ) as absorbed_mxn
+            FROM increases i
+            JOIN torvalia.products p ON p.product_id = i.product_id
             LEFT JOIN torvalia.suppliers s ON s.supplier_id = p.supplier_id
-            LEFT JOIN torvalia.sales_order_lines sol ON sol.product_id = pch.product_id
-            WHERE pch.unit_cost > p.standard_cost * (1 + :threshold / 100.0)
+            LEFT JOIN torvalia.sales_order_lines sol ON sol.product_id = i.product_id
             GROUP BY p.product_id, p.name, p.sku, p.category, s.name,
-                     p.standard_cost, pch.unit_cost, pch.effective_date, p.list_price
-            ORDER BY absorbed_mxn DESC NULLS LAST
+                     i.prev_cost, i.new_cost, i.effective_date, i.pct_increase, p.list_price
+            ORDER BY pct_increase DESC NULLS LAST
         """), {"threshold": POLICY_THRESHOLD_PCT})
 
         rows = r.fetchall()
@@ -53,10 +64,15 @@ async def get_cost_increases(db: AsyncSession = Depends(get_db)):
 
         increases = []
         for row in rows:
-            days = int(row[11]) if row[11] is not None else 0
-            absorbed = float(row[12]) if row[12] else 0
             pct = float(row[8]) if row[8] else 0
-            severity = "critica" if absorbed > 100000 else "alta" if absorbed > 30000 else "media" if pct > 10 else "baja"
+            days = int(row[10]) if row[10] is not None else 0
+            absorbed = float(row[11]) if row[11] else 0
+            severity = "critica" if pct > 20 else "alta" if pct > 10 else "media" if pct > 5 else "baja"
+            prev_cost = float(row[5]) if row[5] else 0
+            new_cost = float(row[6]) if row[6] else 0
+            list_price = float(row[9]) if row[9] else 0
+            # Suggested price: maintain same margin ratio
+            suggested_price = round(list_price * (new_cost / prev_cost), 2) if prev_cost > 0 else list_price
 
             increases.append({
                 "product_id": row[0],
@@ -64,14 +80,17 @@ async def get_cost_increases(db: AsyncSession = Depends(get_db)):
                 "sku": row[2],
                 "category": row[3],
                 "supplier_name": row[4] or "Sin dato",
-                "current_std_cost_mxn": float(row[5]) if row[5] else None,
-                "new_cost_mxn": float(row[6]) if row[6] else None,
+                "prev_cost_mxn": prev_cost,
+                "new_cost_mxn": new_cost,
                 "pct_increase": pct,
                 "effective_date": str(row[7]) if row[7] else None,
-                "current_list_price_mxn": float(row[9]) if row[9] else None,
+                "current_list_price_mxn": list_price,
+                "suggested_list_price_mxn": suggested_price,
                 "days_since_increase": days,
                 "days_vs_notice_limit": days - NOTICE_DAYS,
                 "days_vs_review_limit": days - REVIEW_DAYS,
+                "notice_overdue": days > NOTICE_DAYS,
+                "review_overdue": days > REVIEW_DAYS,
                 "absorbed_mxn": absorbed,
                 "severity": severity,
                 "severity_color": "#7c3aed" if severity == "critica" else "#ef4444" if severity == "alta" else "#f97316" if severity == "media" else "#eab308",
@@ -89,7 +108,8 @@ async def get_cost_increases(db: AsyncSession = Depends(get_db)):
                 "reference": "POL-FIN-004 §3.1-3.3",
             },
             "total": len(increases),
-            "source_tables": "torvalia.product_cost_history + products + suppliers + sales_order_lines",
+            "source_note": "Alzas detectadas comparando entradas consecutivas por producto (LAG). Sin_base si no hay historial.",
+            "source_tables": "torvalia.product_cost_history (LAG) + products + suppliers",
             "increases": increases,
         }
     except Exception as e:
