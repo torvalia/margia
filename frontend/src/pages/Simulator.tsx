@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { api } from '../lib/api'
 import { fmtMXN, fmtPct } from '../lib/format'
 import SinDato from '../components/SinDato'
@@ -14,6 +14,8 @@ const ENTITY_TYPES = [
 export default function Simulator() {
   const [entityType, setEntityType] = useState('product')
   const [entityValue, setEntityValue] = useState('')
+  const [options, setOptions] = useState<string[]>([])
+  const [loadingOptions, setLoadingOptions] = useState(false)
   const [priceChg, setPriceChg] = useState(0)
   const [volChg, setVolChg] = useState(0)
   const [result, setResult] = useState<any>(null)
@@ -22,6 +24,18 @@ export default function Simulator() {
   const [saved, setSaved] = useState(false)
   const [scenarioName, setScenarioName] = useState('')
   const [scenarios, setScenarios] = useState<any[]>([])
+
+  // Load dropdown options whenever entity type changes
+  useEffect(() => {
+    setEntityValue('')
+    setOptions([])
+    setLoadingOptions(true)
+    fetch(`/api/simulator/options?entity_type=${entityType}`)
+      .then(r => r.json())
+      .then(d => setOptions(d.options ?? []))
+      .catch(() => setOptions([]))
+      .finally(() => setLoadingOptions(false))
+  }, [entityType])
 
   const run = async () => {
     if (!entityValue.trim()) return
@@ -62,8 +76,30 @@ export default function Simulator() {
             </select>
           </div>
           <div>
-            <label className="data-label block mb-1">Valor</label>
-            <input value={entityValue} onChange={e => setEntityValue(e.target.value)} placeholder={`Nombre del ${ENTITY_TYPES.find(e => e.value === entityType)?.label.toLowerCase()}`} className="w-full border rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-800" />
+            <label className="data-label block mb-1">
+              {ENTITY_TYPES.find(e => e.value === entityType)?.label}
+              {loadingOptions && <span className="ml-2 text-xs text-gray-400">Cargando…</span>}
+            </label>
+            {options.length > 0 ? (
+              <select
+                value={entityValue}
+                onChange={e => setEntityValue(e.target.value)}
+                className="w-full border rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-800"
+              >
+                <option value="">— Selecciona —</option>
+                {options.map(opt => (
+                  <option key={opt} value={opt}>{opt}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={entityValue}
+                onChange={e => setEntityValue(e.target.value)}
+                placeholder={loadingOptions ? 'Cargando opciones…' : `Nombre del ${ENTITY_TYPES.find(e => e.value === entityType)?.label.toLowerCase()}`}
+                className="w-full border rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-800"
+                disabled={loadingOptions}
+              />
+            )}
           </div>
         </div>
 

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Margia — Guía del Simulador</title>
+<style>
+  :root {
+    --brand: #4f46e5;
+    --brand-light: #eef2ff;
+    --success: #16a34a;
+    --warn: #d97706;
+    --danger: #dc2626;
+    --text: #111827;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --bg: #f9fafb;
+    --card: #ffffff;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--text); background: var(--bg); line-height: 1.6; }
+  .hero { background: var(--brand); color: white; padding: 48px 40px 36px; }
+  .hero h1 { font-size: 2rem; font-weight: 700; }
+  .hero p { opacity: .85; margin-top: 8px; font-size: 1.05rem; }
+  .hero .badge { display: inline-block; background: rgba(255,255,255,.2); border-radius: 20px; padding: 3px 14px; font-size: .8rem; margin-top: 12px; }
+  .container { max-width: 860px; margin: 0 auto; padding: 40px 24px 80px; }
+  h2 { font-size: 1.3rem; font-weight: 700; margin: 40px 0 16px; border-bottom: 2px solid var(--brand-light); padding-bottom: 8px; color: var(--brand); }
+  h3 { font-size: 1rem; font-weight: 600; margin: 24px 0 8px; }
+  p { color: #374151; margin-bottom: 12px; }
+  .step-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 20px 0; }
+  .step { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; position: relative; }
+  .step .num { width: 32px; height: 32px; border-radius: 50%; background: var(--brand); color: white; font-weight: 700; font-size: .9rem; display: flex; align-items: center; justify-content: center; margin-bottom: 12px; }
+  .step h3 { margin-top: 0; }
+  .mockup { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; margin: 20px 0; }
+  .mockup-label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 4px; }
+  .mockup-select { width: 100%; border: 1.5px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: .9rem; background: white; color: var(--text); appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%236b7280' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; cursor: pointer; }
+  .mockup-select:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px rgba(79,70,229,.15); }
+  .mockup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .mockup-btn { background: var(--brand); color: white; border: none; border-radius: 8px; padding: 10px 24px; font-size: .9rem; font-weight: 600; cursor: pointer; margin-top: 16px; }
+  .callout { border-left: 4px solid var(--brand); background: var(--brand-light); padding: 14px 18px; border-radius: 0 8px 8px 0; margin: 16px 0; font-size: .9rem; }
+  .callout.warn { border-color: var(--warn); background: #fffbeb; }
+  .callout.success { border-color: var(--success); background: #f0fdf4; }
+  .tag { display: inline-block; background: var(--brand-light); color: var(--brand); border-radius: 4px; padding: 1px 8px; font-size: .78rem; font-weight: 600; margin-right: 4px; }
+  .tag.green { background: #dcfce7; color: var(--success); }
+  .tag.red { background: #fee2e2; color: var(--danger); }
+  table { width: 100%; border-collapse: collapse; font-size: .88rem; margin: 16px 0; }
+  th { background: var(--brand-light); color: var(--brand); font-weight: 600; text-align: left; padding: 10px 14px; }
+  td { padding: 9px 14px; border-bottom: 1px solid var(--border); }
+  tr:last-child td { border-bottom: none; }
+  .api-block { background: #1e1e2e; color: #cdd6f4; border-radius: 10px; padding: 18px 20px; font-family: 'Courier New', monospace; font-size: .82rem; margin: 12px 0; overflow-x: auto; }
+  .api-block .method { color: #89b4fa; font-weight: 700; }
+  .api-block .path { color: #a6e3a1; }
+  .api-block .comment { color: #6c7086; }
+  .footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 60px; padding-top: 24px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <h1>Simulador ¿Qué pasa si…? — Guía de uso</h1>
+  <p>Centro de Mando de Margen y Descuentos · TORVALIA</p>
+  <span class="badge">Margia v2 · Diciembre 2026</span>
+</div>
+
+<div class="container">
+
+  <h2>¿Qué hace el Simulador?</h2>
+  <p>El Simulador permite estimar el impacto en margen antes de tomar una decisión. Puedes cambiar el precio de venta y el volumen estimado para un producto, proveedor, categoría, cliente o sucursal, y ver tres escenarios (Prudente, Esperado, Exigente) con su margen resultante.</p>
+  <div class="callout warn">
+    Todas las cifras son <strong>estimaciones</strong>, no garantías. Los supuestos de volumen son editables. La decisión final siempre la toma una persona.
+  </div>
+
+  <h2>El dropdown de Producto (nuevo en v2)</h2>
+  <p>En lugar de escribir el nombre del producto a mano, ahora hay un <strong>selector desplegable</strong> que carga los valores reales desde la base de datos de TORVALIA. Esto elimina errores de tipeo y asegura que la simulación usa exactamente el nombre que existe en los datos.</p>
+
+  <div class="callout success">
+    El dropdown cambia automáticamente según el <strong>Tipo de entidad</strong> seleccionado: si eliges Proveedor, carga proveedores; si eliges Categoría, carga categorías; y así para cada tipo.
+  </div>
+
+  <h3>Vista del selector en pantalla</h3>
+  <div class="mockup">
+    <div class="mockup-grid">
+      <div>
+        <div class="mockup-label">Tipo de entidad</div>
+        <select class="mockup-select">
+          <option selected>Producto</option>
+          <option>Proveedor</option>
+          <option>Categoría</option>
+          <option>Cliente</option>
+          <option>Sucursal</option>
+        </select>
+      </div>
+      <div>
+        <div class="mockup-label">Producto</div>
+        <select class="mockup-select">
+          <option>— Selecciona —</option>
+          <option>Tornillo hexagonal M8</option>
+          <option selected>Válvula de paso 1/2"</option>
+          <option>Manguera hidráulica 3/4</option>
+          <option>Compresor 50L</option>
+        </select>
+      </div>
+    </div>
+    <button class="mockup-btn">Simular</button>
+  </div>
+
+  <h2>Pasos para usar el Simulador</h2>
+  <div class="step-grid">
+    <div class="step">
+      <div class="num">1</div>
+      <h3>Elige el tipo de entidad</h3>
+      <p>Selecciona si quieres simular por Producto, Proveedor, Categoría, Cliente o Sucursal.</p>
+    </div>
+    <div class="step">
+      <div class="num">2</div>
+      <h3>Selecciona del dropdown</h3>
+      <p>El selector carga automáticamente los valores reales de la base. Elige el que quieres analizar.</p>
+    </div>
+    <div class="step">
+      <div class="num">3</div>
+      <h3>Ajusta precio y volumen</h3>
+      <p>Mueve los sliders de <em>Cambio de precio</em> y <em>Cambio de volumen</em> para definir el escenario.</p>
+    </div>
+    <div class="step">
+      <div class="num">4</div>
+      <h3>Lee los tres escenarios</h3>
+      <p>El sistema calcula Prudente, Esperado y Exigente. Los que caen bajo el piso de política se marcan en rojo.</p>
+    </div>
+    <div class="step">
+      <div class="num">5</div>
+      <h3>Guarda el escenario</h3>
+      <p>Dale un nombre y guárdalo. Puedes comparar varios escenarios en la tabla al pie de la pantalla.</p>
+    </div>
+  </div>
+
+  <h2>Referencia de los tres escenarios</h2>
+  <table>
+    <thead>
+      <tr><th>Escenario</th><th>Variación de precio</th><th>Variación de volumen</th><th>Uso típico</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><span class="tag">Prudente</span></td><td>−5 % del cambio pedido</td><td>−10 % del volumen actual</td><td>Peor caso razonable</td></tr>
+      <tr><td><span class="tag" style="background:#ede9fe;color:#7c3aed">Esperado</span></td><td>Exactamente el cambio pedido</td><td>Sin variación</td><td>Caso base</td></tr>
+      <tr><td><span class="tag" style="background:#ffedd5;color:#c2410c">Exigente</span></td><td>+5 % del cambio pedido</td><td>+10 % del volumen actual</td><td>Mejor caso optimista</td></tr>
+    </tbody>
+  </table>
+  <p>El piso de margen que activa la alerta roja viene de <strong>§2.1 POL-FIN-004 v3.2</strong>.</p>
+
+  <h2>API — Endpoint de opciones del dropdown</h2>
+  <p>El dropdown llama a este endpoint automáticamente al cambiar el tipo de entidad:</p>
+  <div class="api-block">
+    <span class="method">GET</span> <span class="path">/api/simulator/options?entity_type=product</span><br><br>
+    <span class="comment">// Parámetros</span><br>
+    entity_type: "product" | "supplier" | "category" | "customer" | "branch"<br><br>
+    <span class="comment">// Respuesta</span><br>
+    {<br>
+    &nbsp;&nbsp;"options": ["Tornillo hexagonal M8", "Válvula de paso 1/2\"", ...]<br>
+    }
+  </div>
+  <p>Devuelve hasta 500 valores distintos, ordenados alfabéticamente. Si la base no está disponible, devuelve <code>{"options": []}</code> y el campo cae a modo texto libre.</p>
+
+  <h2>Comportamiento del campo cuando no hay datos</h2>
+  <div class="callout">
+    Si el dropdown no recibe opciones (sin conexión a base de datos o error temporal), el campo vuelve automáticamente a ser un <strong>input de texto libre</strong> para no bloquear al usuario. Se muestra el mensaje <em>"Cargando opciones…"</em> mientras espera la respuesta.
+  </div>
+
+  <h2>Preguntas frecuentes</h2>
+  <h3>¿El Simulador modifica datos en la base?</h3>
+  <p>No. El Simulador es de solo lectura. Los escenarios guardados se almacenan en memoria de sesión, no en la base de datos de TORVALIA.</p>
+  <h3>¿Puedo comparar dos productos lado a lado?</h3>
+  <p>Sí: simula el primero, guárdalo con un nombre, luego simula el segundo y guárdalo. La tabla de comparación al pie de la pantalla los muestra en paralelo.</p>
+  <h3>¿Por qué algunos márgenes aparecen en rojo?</h3>
+  <p>Porque el margen resultante cae por debajo del piso establecido en la política §2.1 POL-FIN-004 v3.2. Esto no bloquea la simulación — es una alerta para que el analista la tome en cuenta.</p>
+
+  <div class="footer">
+    Margia · Centro de Mando de Margen y Descuentos · TORVALIA · Datos ficticios para demostración<br>
+    Las proyecciones y simulaciones son estimaciones, no garantías. Las decisiones las toma una persona.
+  </div>
+
+</div>
+</body>
+</html>

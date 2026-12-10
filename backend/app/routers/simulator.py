@@ -54,6 +54,31 @@ def _build_where(entity_type: str, entity_value: str, params: dict):
     return "", params
 
 
+@router.get("/options")
+async def get_entity_options(entity_type: str = "product", db: AsyncSession = Depends(get_db)):
+    """Return distinct values for the given entity_type to populate dropdowns."""
+    if db is None:
+        return {"options": []}
+    try:
+        if entity_type == "product":
+            q = f"SELECT DISTINCT name FROM {DB_SCHEMA}.products WHERE name IS NOT NULL ORDER BY name LIMIT 500"
+        elif entity_type == "supplier":
+            q = f"SELECT DISTINCT name FROM {DB_SCHEMA}.suppliers WHERE name IS NOT NULL ORDER BY name LIMIT 500"
+        elif entity_type == "category":
+            q = f"SELECT DISTINCT category FROM {DB_SCHEMA}.products WHERE category IS NOT NULL ORDER BY category LIMIT 200"
+        elif entity_type == "customer":
+            q = f"SELECT DISTINCT name FROM {DB_SCHEMA}.customers WHERE name IS NOT NULL ORDER BY name LIMIT 500"
+        elif entity_type == "branch":
+            q = f"SELECT DISTINCT name FROM {DB_SCHEMA}.warehouses WHERE name IS NOT NULL ORDER BY name LIMIT 200"
+        else:
+            return {"options": []}
+        rows = await db.execute(text(q))
+        col = "category" if entity_type == "category" else "name"
+        return {"options": [r[0] for r in rows.fetchall() if r[0]]}
+    except Exception as e:
+        return {"options": [], "error": str(e)}
+
+
 @router.post("/run")
 async def run_simulation(req: SimRequest, db: AsyncSession = Depends(get_db)):
     if db is None:
