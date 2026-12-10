@@ -34,8 +34,6 @@ async def list_drafts():
 @router.post("/aviso-alza-costo")
 async def create_cost_increase_draft(req: DraftRequest, db: AsyncSession = Depends(get_db)):
     global _next_id
-    if db is None:
-        return {"error": "sin_dato"}
 
     producto_id = req.referencia_id
     texto = f"""BORRADOR — AVISO DE ALZA DE COSTO
