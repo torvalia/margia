@@ -1,247 +1,191 @@
 """
-/api/margins — fichas de tendencia de margen.
-Schema: torvalia. Margen ponderado por venta, no promedio simple.
-
-GET /api/margins/summary?entity=vendor|customer|category|branch|product|supplier
-GET /api/margins/trend?entity=vendor&value=<name>
+/api/margins — margin analysis by entity (vendor, customer, category, branch, product, supplier).
+All calculations: weighted margin = SUM(margin_amount) / SUM(revenue) — not simple average.
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
-from app.database import get_db, DB_SCHEMA
+from app.database import get_db
 from typing import Optional
 
 router = APIRouter(prefix="/api/margins", tags=["margins"])
 
-MARGIN_FORMULA = "SUM((unit_price-unit_cost)*qty) / SUM(unit_price*qty) * 100"
-CURRENCY = "MXN"
+DB_SCHEMA = "torvalia"
 
 
-def _entity_query(entity: str) -> Optional[str]:
-    if entity == "vendor":
-        return f"""
-            SELECT e.full_name AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.employees e
-            JOIN {DB_SCHEMA}.sales_orders so ON so.sales_rep_id = e.employee_id
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.order_id = so.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY e.full_name
-            ORDER BY margen_total_mxn DESC
-        """
-    elif entity == "customer":
-        return f"""
-            SELECT c.name AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.customers c
-            JOIN {DB_SCHEMA}.sales_orders so ON so.customer_id = c.customer_id
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.order_id = so.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY c.name
-            ORDER BY margen_total_mxn DESC
-            LIMIT 50
-        """
-    elif entity == "category":
-        return f"""
-            SELECT p.category AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.products p
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.product_id = p.product_id
-            JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY p.category
-            ORDER BY margen_total_mxn DESC
-        """
-    elif entity == "branch":
-        return f"""
-            SELECT w.name AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.warehouses w
-            JOIN {DB_SCHEMA}.sales_orders so ON so.warehouse_id = w.warehouse_id
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.order_id = so.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY w.name
-            ORDER BY margen_total_mxn DESC
-        """
-    elif entity == "product":
-        return f"""
-            SELECT p.name AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.products p
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.product_id = p.product_id
-            JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY p.name
-            ORDER BY margen_total_mxn DESC
-            LIMIT 50
-        """
-    elif entity == "supplier":
-        return f"""
-            SELECT s.name AS entidad,
-                SUM(sol.qty * sol.unit_price) AS venta_total_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_total_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                COUNT(DISTINCT sol.line_id) AS num_lineas,
-                MAX(so.order_date) AS ultimo_dato
-            FROM {DB_SCHEMA}.suppliers s
-            JOIN {DB_SCHEMA}.products p ON p.supplier_id = s.supplier_id
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.product_id = p.product_id
-            JOIN {DB_SCHEMA}.sales_orders so ON so.order_id = sol.order_id
-            WHERE so.status != 'cancelled'
-            GROUP BY s.name
-            ORDER BY margen_total_mxn DESC
-        """
-    return None
+async def _discover_sales(db):
+    """Return (table_name, col_map) or (None, {})."""
+    candidates = ["ventas","pedidos","ordenes","sales","orders","lineas_pedido","detalle_pedido","order_lines","sale_lines","sales_order_lines"]
+    r = await db.execute(text(f"""
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema='{DB_SCHEMA}' AND table_type='BASE TABLE' AND table_name=ANY(:c) LIMIT 1
+    """), {"c": candidates})
+    row = r.fetchone()
+    if not row:
+        return None, {}
+    tname = row[0]
+    r2 = await db.execute(text(f"SELECT column_name FROM information_schema.columns WHERE table_schema='{DB_SCHEMA}' AND table_name=:t"), {"t": tname})
+    cols = [c[0] for c in r2.fetchall()]
+
+    def find(keywords):
+        for c in cols:
+            if any(k in c.lower() for k in keywords):
+                return c
+        return None
+
+    return tname, {
+        "price": find(["unit_price","precio_venta","precio","price","total","importe","revenue"]),
+        "cost": find(["unit_cost","costo","cost"]),
+        "margin": find(["margen","margin"]),
+        "date": find(["fecha","date","order_date","created_at"]),
+        "vendor": find(["vendedor","vendor","seller","sales_rep","rep_name"]),
+        "customer": find(["cliente","customer","client","customer_name"]),
+        "category": find(["categoria","category","cat","familia","family","product_category"]),
+        "branch": find(["sucursal","branch","tienda","store","ubicacion","location"]),
+        "product": find(["producto","product","sku","articulo","product_name","item"]),
+        "supplier": find(["proveedor","supplier","fabricante","vendor_name","supplier_name"]),
+        "quantity": find(["cantidad","qty","quantity","unidades"]),
+        "currency": find(["moneda","currency"]),
+        "discount": find(["descuento","discount","discount_pct"]),
+    }
+
+
+def _margin_expr(col_map):
+    p = col_map.get("price")
+    c = col_map.get("cost")
+    m = col_map.get("margin")
+    if m:
+        return f'ROUND(SUM("{m}"::numeric * COALESCE("{p}"::numeric,1)) / NULLIF(SUM("{p}"::numeric),0) * 100, 2)'
+    if p and c:
+        return f'ROUND(SUM("{p}"::numeric - "{c}"::numeric) / NULLIF(SUM("{p}"::numeric),0) * 100, 2)'
+    return "NULL"
 
 
 @router.get("/summary")
-async def get_margin_summary(
-    entity: str = Query("vendor"),
-    db: AsyncSession = Depends(get_db)
+async def margin_summary(
+    entity: str = Query("vendor", description="vendor|customer|category|branch|product|supplier"),
+    db: AsyncSession = Depends(get_db),
 ):
     if db is None:
-        return {"error": "sin_dato", "data": []}
+        return {"error": "sin_dato"}
 
-    sql = _entity_query(entity)
-    if not sql:
-        return {"error": "sin_dato", "message": f"Entidad '{entity}' no reconocida. Usa: vendor, customer, category, branch, product, supplier", "data": []}
+    tname, col_map = await _discover_sales(db)
+    if not tname:
+        return {"error": "sin_dato", "message": "No se encontró tabla de ventas reconocible"}
+
+    entity_map = {
+        "vendor": col_map.get("vendor"),
+        "customer": col_map.get("customer"),
+        "category": col_map.get("category"),
+        "branch": col_map.get("branch"),
+        "product": col_map.get("product"),
+        "supplier": col_map.get("supplier"),
+    }
+    group_col = entity_map.get(entity)
+    if not group_col:
+        return {"error": "sin_dato", "message": f"Columna para '{entity}' no encontrada en la tabla '{tname}'"}
+
+    date_col = col_map.get("date")
+    price_col = col_map.get("price")
+    margin_expr = _margin_expr(col_map)
+
+    date_filter = f'WHERE "{date_col}" IS NOT NULL' if date_col else "WHERE 1=1"
+    date_range_q = f'SELECT MIN("{date_col}"), MAX("{date_col}") FROM {DB_SCHEMA}."{tname}"' if date_col else "SELECT NULL, NULL"
 
     try:
-        r = await db.execute(text(sql))
-        rows = r.mappings().all()
+        dr = await db.execute(text(date_range_q))
+        drow = dr.fetchone()
+        date_from, date_to = (str(drow[0]) if drow[0] else None), (str(drow[1]) if drow[1] else None)
 
-        # Date range
-        date_r = await db.execute(text(f"""
-            SELECT MIN(order_date) AS date_from, MAX(order_date) AS date_to
-            FROM {DB_SCHEMA}.sales_orders WHERE status != 'cancelled'
-        """))
-        dates = date_r.mappings().fetchone()
-
+        q = f"""
+            SELECT
+                COALESCE("{group_col}"::text, 'Sin dato') as entidad,
+                {margin_expr} as margen_pct,
+                ROUND(SUM(COALESCE("{price_col}"::numeric,0)),2) as venta_total_mxn,
+                COUNT(*) as num_lineas,
+                MAX("{date_col}") as ultimo_dato
+            FROM {DB_SCHEMA}."{tname}"
+            {date_filter}
+            GROUP BY "{group_col}"
+            ORDER BY venta_total_mxn DESC NULLS LAST
+            LIMIT 50
+        """
+        r = await db.execute(text(q))
+        rows = r.fetchall()
         return {
             "entity": entity,
-            "data": [{
-                "entidad": row["entidad"],
-                "venta_total_mxn": float(row["venta_total_mxn"] or 0),
-                "costo_total_mxn": float(row["costo_total_mxn"] or 0),
-                "margen_total_mxn": float(row["margen_total_mxn"] or 0),
-                "margen_pct": round(float(row["margen_pct"] or 0), 2),
-                "num_lineas": int(row["num_lineas"] or 0),
-                "ultimo_dato": str(row["ultimo_dato"])[:10] if row["ultimo_dato"] else None,
-            } for row in rows],
-            "date_from": str(dates["date_from"])[:10] if dates["date_from"] else None,
-            "date_to": str(dates["date_to"])[:10] if dates["date_to"] else None,
-            "margin_formula": MARGIN_FORMULA,
-            "currency": CURRENCY,
-            "table": f"{DB_SCHEMA}.sales_order_lines + sales_orders",
-            "nota": "Margen ponderado por venta. Excluye pedidos cancelados.",
+            "table": tname,
+            "schema": DB_SCHEMA,
+            "date_from": date_from,
+            "date_to": date_to,
+            "margin_formula": "SUM(margen_monto)/SUM(precio_venta)*100 — ponderado por venta",
+            "currency": "MXN",
+            "data": [
+                {
+                    "entidad": row[0],
+                    "margen_pct": float(row[1]) if row[1] is not None else None,
+                    "venta_total_mxn": float(row[2]) if row[2] is not None else None,
+                    "num_lineas": int(row[3]),
+                    "ultimo_dato": str(row[4]) if row[4] else None,
+                }
+                for row in rows
+            ],
         }
     except Exception as e:
-        return {"error": str(e), "data": []}
+        return {"error": str(e), "table": tname, "schema": DB_SCHEMA}
 
 
 @router.get("/trend")
-async def get_margin_trend(
+async def margin_trend(
     entity: str = Query("vendor"),
-    value: str = Query(""),
-    months: int = Query(12, ge=1, le=36),
-    db: AsyncSession = Depends(get_db)
+    value: str = Query(..., description="Entity value to filter on"),
+    db: AsyncSession = Depends(get_db),
 ):
     if db is None:
-        return {"error": "sin_dato", "data": []}
-    if not value:
-        return {"error": "sin_dato", "message": "Parámetro 'value' requerido", "data": []}
+        return {"error": "sin_dato"}
 
-    # Build join and filter based on entity
-    if entity == "vendor":
-        join = f"JOIN {DB_SCHEMA}.employees e ON e.employee_id = so.sales_rep_id"
-        where = "AND e.full_name = :val"
-    elif entity == "customer":
-        join = f"JOIN {DB_SCHEMA}.customers c ON c.customer_id = so.customer_id"
-        where = "AND c.name = :val"
-    elif entity == "category":
-        join = f"JOIN {DB_SCHEMA}.products p ON p.product_id = sol.product_id"
-        where = "AND p.category = :val"
-    elif entity == "branch":
-        join = f"JOIN {DB_SCHEMA}.warehouses w ON w.warehouse_id = so.warehouse_id"
-        where = "AND w.name = :val"
-    elif entity == "product":
-        join = f"JOIN {DB_SCHEMA}.products p ON p.product_id = sol.product_id"
-        where = "AND p.name = :val"
-    elif entity == "supplier":
-        join = f"""JOIN {DB_SCHEMA}.products p ON p.product_id = sol.product_id
-                   JOIN {DB_SCHEMA}.suppliers s ON s.supplier_id = p.supplier_id"""
-        where = "AND s.name = :val"
-    else:
-        return {"error": "sin_dato", "message": f"Entidad '{entity}' no reconocida", "data": []}
+    tname, col_map = await _discover_sales(db)
+    if not tname:
+        return {"error": "sin_dato"}
+
+    entity_col_map = {
+        "vendor": col_map.get("vendor"),
+        "customer": col_map.get("customer"),
+        "category": col_map.get("category"),
+        "branch": col_map.get("branch"),
+        "product": col_map.get("product"),
+        "supplier": col_map.get("supplier"),
+    }
+    group_col = entity_col_map.get(entity)
+    date_col = col_map.get("date")
+    price_col = col_map.get("price")
+    margin_expr = _margin_expr(col_map)
+
+    if not group_col or not date_col:
+        return {"error": "sin_dato"}
 
     try:
-        r = await db.execute(text(f"""
+        q = f"""
             SELECT
-                DATE_TRUNC('month', so.order_date) AS mes,
-                SUM(sol.qty * sol.unit_price) AS venta_mxn,
-                SUM(sol.qty * sol.unit_cost) AS costo_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) AS margen_mxn,
-                SUM(sol.qty * (sol.unit_price - sol.unit_cost)) /
-                    NULLIF(SUM(sol.qty * sol.unit_price), 0) * 100 AS margen_pct,
-                AVG(sol.discount_pct) AS descuento_promedio
-            FROM {DB_SCHEMA}.sales_orders so
-            JOIN {DB_SCHEMA}.sales_order_lines sol ON sol.order_id = so.order_id
-            {join}
-            WHERE so.status != 'cancelled'
-              AND so.order_date >= (SELECT MAX(order_date) FROM {DB_SCHEMA}.sales_orders)
-                                    - INTERVAL '1 month' * :months
-              {where}
-            GROUP BY mes
-            ORDER BY mes
-        """), {"val": value, "months": months})
-        rows = r.mappings().all()
-
+                DATE_TRUNC('month', "{date_col}") as mes,
+                {margin_expr} as margen_pct,
+                ROUND(SUM(COALESCE("{price_col}"::numeric,0)),2) as venta_total_mxn
+            FROM {DB_SCHEMA}."{tname}"
+            WHERE "{group_col}"::text = :val
+            GROUP BY 1
+            ORDER BY 1
+        """
+        r = await db.execute(text(q), {"val": value})
+        rows = r.fetchall()
         return {
             "entity": entity,
             "value": value,
-            "data": [{
-                "mes": str(row["mes"])[:7],
-                "venta_mxn": float(row["venta_mxn"] or 0),
-                "costo_mxn": float(row["costo_mxn"] or 0),
-                "margen_mxn": float(row["margen_mxn"] or 0),
-                "margen_pct": round(float(row["margen_pct"] or 0), 2),
-                "descuento_promedio": round(float(row["descuento_promedio"] or 0), 2),
-            } for row in rows],
-            "margin_formula": MARGIN_FORMULA,
-            "currency": CURRENCY,
-            "nota": f"Últimos {months} meses desde el último dato.",
+            "currency": "MXN",
+            "margin_formula": "ponderado por venta",
+            "data": [
+                {"mes": str(row[0])[:7], "margen_pct": float(row[1]) if row[1] else None, "venta_total_mxn": float(row[2]) if row[2] else None}
+                for row in rows
+            ],
         }
     except Exception as e:
-        return {"error": str(e), "data": []}
+        return {"error": str(e)}

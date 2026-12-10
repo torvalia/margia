@@ -1,108 +1,108 @@
 """
-/api/drafts — borradores generados por la app.
-En memoria (no persiste — solo lectura de BD).
-
-GET  /api/drafts
-POST /api/drafts                  — crear borrador
-POST /api/drafts/{id}/action      — aprobar, rechazar, marcar revisión
-GET  /api/drafts/audit/log        — bitácora de acciones
+/api/drafts — draft management and approval flow.
+Nothing is sent automatically; all actions produce drafts for human review.
+Drafts are stored in-memory (read-only DB; no persistence).
 """
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.database import get_db
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, Literal
 from datetime import datetime
 import uuid
 
 router = APIRouter(prefix="/api/drafts", tags=["drafts"])
 
 _drafts: dict[str, dict] = {}
-_audit_log: list[dict] = []
+
+ROLES_ALLOWED = {
+    "approve": ["Gerente Comercial", "Director Comercial", "Finanzas"],
+    "reject": ["Gerente Comercial", "Director Comercial", "Finanzas"],
+    "create": ["Analista", "Gerente Comercial", "Finanzas"],
+}
 
 
 class DraftCreate(BaseModel):
-    type: str
+    type: Literal["aviso_alza_costo", "solicitud_descuento", "reporte", "revision", "otro"]
     title: str
     body: str
-    created_by: Optional[str] = "Analista"
-    role: Optional[str] = "Analista"
     related_entity: Optional[str] = None
-    note: Optional[str] = None
+    created_by: str = "Analista"
+    role: str = "Analista"
 
 
 class DraftAction(BaseModel):
-    action: str   # approve | reject | mark_review
+    action: Literal["approve", "reject", "mark_review"]
     actor: str
     role: str
     comment: Optional[str] = None
 
 
 @router.get("")
-async def list_drafts(status: Optional[str] = None):
-    drafts = list(_drafts.values())
+async def list_drafts(status: Optional[str] = Query(None)):
+    all_drafts = list(_drafts.values())
     if status:
-        drafts = [d for d in drafts if d["status"] == status]
-    drafts.sort(key=lambda d: d["created_at"], reverse=True)
-    return {
-        "drafts": drafts,
-        "total": len(drafts),
-        "advertencia": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
-    }
+        all_drafts = [d for d in all_drafts if d["status"] == status]
+    return {"drafts": sorted(all_drafts, key=lambda d: d["created_at"], reverse=True)}
 
 
 @router.post("")
-async def create_draft(body: DraftCreate):
+async def create_draft(draft: DraftCreate):
+    if draft.role not in ROLES_ALLOWED["create"]:
+        return {"error": f"Rol '{draft.role}' no tiene permiso para crear borradores"}
     did = str(uuid.uuid4())[:8]
-    draft = {
+    now = datetime.utcnow().isoformat()
+    _drafts[did] = {
         "id": did,
-        "type": body.type,
-        "title": body.title,
-        "body": body.body,
+        "type": draft.type,
+        "title": draft.title,
+        "body": draft.body,
+        "related_entity": draft.related_entity,
+        "created_by": draft.created_by,
+        "created_at": now,
         "status": "borrador",
-        "created_by": body.created_by or "Analista",
-        "role": body.role or "Analista",
-        "related_entity": body.related_entity,
-        "note": body.note or "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
-        "created_at": datetime.now().isoformat(),
-        "history": [],
+        "history": [{"at": now, "action": "created", "actor": draft.created_by, "role": draft.role, "comment": None}],
+        "note": "Borrador generado por la app. Revísalo antes de usarlo; la app no lo envía.",
     }
-    _drafts[did] = draft
-    return draft
+    return {"id": did, "draft": _drafts[did]}
 
 
-@router.post("/{draft_id}/action")
-async def draft_action(draft_id: str, body: DraftAction):
-    if draft_id not in _drafts:
-        return {"error": "sin_dato", "message": f"Borrador '{draft_id}' no encontrado"}
+@router.get("/{did}")
+async def get_draft(did: str):
+    if did not in _drafts:
+        return {"error": "sin_dato"}
+    return {"draft": _drafts[did]}
 
-    draft = _drafts[draft_id]
-    action_map = {
+
+@router.post("/{did}/action")
+async def act_on_draft(did: str, action: DraftAction):
+    if did not in _drafts:
+        return {"error": "sin_dato"}
+    draft = _drafts[did]
+
+    if action.action in ("approve", "reject") and action.role not in ROLES_ALLOWED[action.action]:
+        return {"error": f"Rol '{action.role}' no puede {action.action} borradores. Requiere: {ROLES_ALLOWED[action.action]}"}
+
+    now = datetime.utcnow().isoformat()
+    new_status = {
         "approve": "aprobado",
         "reject": "rechazado",
         "mark_review": "en_revision",
-    }
-    new_status = action_map.get(body.action, body.action)
+    }[action.action]
+
     draft["status"] = new_status
-
-    entry = {
-        "at": datetime.now().isoformat(),
-        "action": body.action,
-        "actor": body.actor,
-        "role": body.role,
-        "comment": body.comment,
-        "draft_title": draft["title"],
-        "draft_id": draft_id,
-    }
-    draft["history"].append(entry)
-    _audit_log.append(entry)
-
-    return draft
+    draft["history"].append({
+        "at": now,
+        "action": action.action,
+        "actor": action.actor,
+        "role": action.role,
+        "comment": action.comment,
+    })
+    return {"draft": draft}
 
 
 @router.get("/audit/log")
 async def audit_log():
-    return {
-        "log": list(reversed(_audit_log)),
-        "total": len(_audit_log),
-    }
+    log = []
+    for draft in _drafts.values():
+        for entry in draft["history"]:
+            log.append({**entry, "draft_id": draft["id"], "draft_title": draft["title"]})
+    return {"log": sorted(log, key=lambda e: e["at"], reverse=True)}
